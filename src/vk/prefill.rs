@@ -6188,10 +6188,6 @@ pub fn sconv_rows(h: u32, l: u32, pw: u32, sg: u32) -> Emitted {
 /// `split ≥ 2` (not with `seg`): split-K, group `g` on slice `g / T` of K (`T` the output tiles), its f32 partials stored
 /// `[split][m][n]` into `Y` (`out` must be [`Out::F32`]), summed by [`gemm_splitk_reduce`].
 pub fn gemm_coop_q4(kdim: u32, n: u32, out: Out, sg: u32, t: CoopTile, seg: u32, m_first: bool, unpack: u32, split: u32) -> Emitted {
-    gemm_coop_q4_schedule(kdim, n, out, sg, t, seg, m_first, unpack, split, false, false)
-}
-
-pub fn gemm_coop_q4_schedule(kdim: u32, n: u32, out: Out, sg: u32, t: CoopTile, seg: u32, m_first: bool, unpack: u32, split: u32, compact: bool, direct_map: bool) -> Emitted {
     let split = split.max(1);
     assert!(split == 1 || (seg == 0 && out == Out::F32 && kdim.is_multiple_of(split * t.stage * t.kt)), "gemm_coop_q4: split-K {split}");
     let bk = t.stage * t.kt;
@@ -6237,74 +6233,6 @@ pub fn gemm_coop_q4_schedule(kdim: u32, n: u32, out: Out, sg: u32, t: CoopTile, 
             let m0 = k.imul(gm, bmc);
             let n0 = k.imul(gn, bnc);
             (m, m0, n0, n0)
-        }
-        Some(sb) if compact => {
-            let nt = k.u(n / bn);
-            let tile = k.udiv(g, nt);
-            let gn = k.umod(g, nt);
-            let base = k.u(2 * seg);
-            let last = k.u(3 * seg - 1);
-            let total = k.ld(sb, last);
-            let inside = k.ult(tile, total);
-            let one = k.u(1);
-            let zero = k.u(0);
-            let outside = k.select_u(inside, zero, one);
-            let outside = k.ieq(outside, one);
-            k.return_if(outside);
-
-            let (e, gm) = if direct_map {
-                let map = k.u(3 * seg);
-                let two = k.u(2);
-                let at = k.imul(tile, two);
-                let at = k.iadd(map, at);
-                let e = k.ld(sb, at);
-                let row_at = k.iadd(at, one);
-                (e, k.ld(sb, row_at))
-            } else {
-            // First expert whose inclusive tile prefix exceeds this tile.
-            let zero = k.u(0);
-            let ec = k.u(seg);
-            let one = k.u(1);
-            let two = k.u(2);
-            let lo = k.var_u32(zero);
-            let hi = k.var_u32(ec);
-            let levels = k.u(seg.ilog2() + 1);
-            k.for_(zero, levels, one, |k, _| {
-                let lower = k.get(lo);
-                let upper = k.get(hi);
-                let sum = k.iadd(lower, upper);
-                let mid = k.udiv(sum, two);
-                let index = k.iadd(base, mid);
-                let prefix = k.ld(sb, index);
-                let left = k.ult(tile, prefix);
-                let next_mid = k.iadd(mid, one);
-                let lower = k.select_u(left, lower, next_mid);
-                let upper = k.select_u(left, mid, upper);
-                k.set(lo, lower);
-                k.set(hi, upper);
-            });
-            let e = k.get(lo);
-            let first = k.ieq(e, zero);
-            let prev_e = k.isub(e, one);
-            let prev_e = k.select_u(first, zero, prev_e);
-            let prev_at = k.iadd(base, prev_e);
-            let prev = k.ld(sb, prev_at);
-            let prev = k.select_u(first, zero, prev);
-
-            (e, k.isub(tile, prev))
-            };
-            let ec = k.u(seg);
-            let off = k.ld(sb, e);
-            let ci = k.iadd(ec, e);
-            let count = k.ld(sb, ci);
-            let end = k.iadd(off, count);
-            let r0 = k.imul(gm, bmc);
-            let m0 = k.iadd(off, r0);
-            let n0 = k.imul(gn, bnc);
-            let nc = k.u(n);
-            let wr = k.imul(e, nc);
-            let wn0 = k.iadd(wr, n0);
-            (end, m0, n0, wn0)
         }
         Some(sb) => {
             let bm1 = k.u(bm - 1);
@@ -6740,7 +6668,7 @@ pub fn gemm_coop_q4_schedule(kdim: u32, n: u32, out: Out, sg: u32, t: CoopTile, 
         Out::Residual => "res",
     };
     done(
-        format!("gemm_coop_q4_{kdim}x{n}_{tag}_t{}x{}x{}_{}x{}_{}x{}_st{}{}{}_u{unpack}{}", t.mt, t.nt, t.kt, t.tm, t.tn, t.sgm, t.sgn, t.stage, if seg > 0 { format!("_seg{seg}") } else { String::new() }, if m_first { "_mf" } else { "" }, if split > 1 { format!("_sk{split}") } else { String::new() }) + if direct { "_d" } else { "" } + if compact { "_compact" } else { "" } + if direct_map { "_map" } else { "" },
+        format!("gemm_coop_q4_{kdim}x{n}_{tag}_t{}x{}x{}_{}x{}_{}x{}_st{}{}{}_u{unpack}{}", t.mt, t.nt, t.kt, t.tm, t.tn, t.sgm, t.sgn, t.stage, if seg > 0 { format!("_seg{seg}") } else { String::new() }, if m_first { "_mf" } else { "" }, if split > 1 { format!("_sk{split}") } else { String::new() }) + if direct { "_d" } else { "" },
         k,
         if seg > 0 { 6 } else { 5 },
     )

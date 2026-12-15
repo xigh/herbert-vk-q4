@@ -923,12 +923,7 @@ impl Net {
                 unsafe { gpu.device.cmd_copy_buffer(cb, route.buf, t.buf, &[vk::BufferCopy { src_offset: 0, dst_offset: (l as u64) * (mb.stride as u64) * row, size: m as u64 * row }]) };
                 gpu.barrier_to_host(cb);
             }
-            let gather_ranges = [whole(b.state), whole(route), whole(lists)];
-            if std::env::var_os("HERBERT_G31_MOE_GATHER_PARALLEL").is_some() {
-                self.run(gpu, cb, format!("moe_gather_parallel_{e}_{kk}_{stride}"), || crate::vk::moe_kernels::gather_parallel(e as u32, kk, stride, sg), &gather_ranges, e as u32)?;
-            } else {
-                self.run(gpu, cb, format!("moe_gather_{e}_{kk}_{stride}"), || crate::vk::moe_kernels::gather(e as u32, kk, stride, sg), &gather_ranges, 1)?;
-            }
+            self.run(gpu, cb, format!("moe_gather_{e}_{kk}_{stride}"), || crate::vk::moe_kernels::gather(e as u32, kk, stride, sg), &[whole(b.state), whole(route), whole(lists)], 1)?;
             self.rows_norm(gpu, cb, b.state, b.x, mw.pre_ff_ln_2, b.xn, m)?;
             // The grouped GEMM (Q4_0 copies, the tiles fitting): each expert's rows packed, the int8 GEMM over the segments.
             let t = self.tuning.clone();
@@ -943,26 +938,16 @@ impl Net {
             let coop_seg = (t.moe_seg == 2).then(|| coop_q4_tile_key(gpu, seg_key)).filter(|ct| (2 * mi as u32).is_multiple_of(ct.block_n()) && (h as u32).is_multiple_of(ct.block_n()));
             if let (Some(ct), Some(&(gqb, gso)), Some(&(dqb, dso))) = (coop_seg, self.q4.get(&mw.gate_up.buf), self.q4.get(&mw.down.buf)) {
                 let mk_ = m * kk;
-                let compact = std::env::var_os("HERBERT_G31_MOE_COMPACT").is_some();
-                let direct_map = compact && std::env::var_os("HERBERT_G31_MOE_DIRECT_MAP").is_some();
-                let tile_m = if compact { ct.block_m() } else { 0 };
-                let group_count = |width| {
-                    if compact {
-                        (mk_.div_ceil(ct.block_m()) + e as u32 - 1) * (width / ct.block_n())
-                    } else {
-                        pf::gemm_seg_groups(e as u32, m, width, ct.block_m(), ct.block_n())
-                    }
-                };
                 let (segs, pos, xp, hp) = (mb.segs, mb.pos, mb.xp, mb.hp);
                 let csg = tc_wave(gpu);
                 let ee = e as u32;
-                self.run(gpu, cb, format!("moe_segments_{e}_{stride}_{tile_m}_{direct_map}"), || crate::vk::moe_kernels::segments_tiled(e as u32, stride, sg, tile_m, direct_map), &[whole(lists), whole(segs), whole(pos)], 1)?;
+                self.run(gpu, cb, format!("moe_segments_{e}_{stride}"), || crate::vk::moe_kernels::segments(e as u32, stride, sg), &[whole(lists), whole(segs), whole(pos)], 1)?;
                 self.run(gpu, cb, format!("moe_pack_{h}_{kk}"), || crate::vk::moe_kernels::pack_rows(h as u32, kk, sg), &[whole(b.xn), whole(pos), whole(xp)], mk_)?;
                 let ranges = [whole(b.state), Range::part(gqb, 0, gso), whole(xp), whole(egu), Range::part(gqb, gso, gqb.size - gso), whole(segs)];
-                self.run(gpu, cb, format!("gcq4seg_{h}x{}_{}_{tile_m}", 2 * mi, seg_key), || pf::gemm_coop_q4_schedule(h as u32, 2 * mi as u32, Out::Bf16, csg, ct, ee, false, 0, 1, compact, direct_map), &ranges, group_count(2 * mi as u32))?;
+                self.run(gpu, cb, format!("gcq4seg_{h}x{}_{}", 2 * mi, seg_key), || pf::gemm_coop_q4(h as u32, 2 * mi as u32, Out::Bf16, csg, ct, ee, false, 0, 1), &ranges, pf::gemm_seg_groups(ee, m, 2 * mi as u32, ct.block_m(), ct.block_n()))?;
                 self.run(gpu, cb, format!("moe_gelu_packed_{mi}_{kk}"), || crate::vk::moe_kernels::gelu_packed(mi as u32, kk, sg), &[whole(b.state), whole(egu), whole(hp)], (mk_ * mi as u32).div_ceil(256))?;
                 let ranges = [whole(b.state), Range::part(dqb, 0, dso), whole(hp), whole(ey), Range::part(dqb, dso, dqb.size - dso), whole(segs)];
-                self.run(gpu, cb, format!("gcq4seg_{mi}x{h}_{}_{tile_m}_{direct_map}", seg_key), || pf::gemm_coop_q4_schedule(mi as u32, h as u32, Out::Bf16, csg, ct, ee, false, 0, 1, compact, direct_map), &ranges, group_count(h as u32))?;
+                self.run(gpu, cb, format!("gcq4seg_{mi}x{h}_{}", seg_key), || pf::gemm_coop_q4(mi as u32, h as u32, Out::Bf16, csg, ct, ee, false, 0, 1), &ranges, pf::gemm_seg_groups(ee, m, h as u32, ct.block_m(), ct.block_n()))?;
                 self.run(gpu, cb, format!("moe_combine_packed_{h}_{kk}"), || crate::vk::moe_kernels::combine_packed(h as u32, kk, sg), &[whole(ey), whole(route), whole(b.o_out), whole(pos)], m * (h as u32).div_ceil(256))?;
                 self.rows_norm_add(gpu, cb, b.o_out, mw.post_ff_ln_2, h1, None, m)?;
                 return if fuse && l + 1 < nl {
@@ -1904,7 +1889,7 @@ impl GemmaEngine {
                         lists: a.alloc(gpu, ((e + e * n) * 4) as u64, Place::Device)?,
                         egu: mk(a, kk * 2 * mi)?,
                         ey: mk(a, kk * h)?,
-                        segs: a.alloc(gpu, ((3 * e + 2 * n * kk) * 4) as u64, Place::Device)?,
+                        segs: a.alloc(gpu, (2 * e * 4) as u64, Place::Device)?,
                         pos: a.alloc(gpu, (n * kk * 4) as u64, Place::Device)?,
                         xp: mk(a, kk * h)?,
                         hp: mk(a, kk * mi)?,

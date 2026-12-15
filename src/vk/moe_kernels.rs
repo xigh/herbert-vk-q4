@@ -886,69 +886,10 @@ pub fn gather(experts: u32, top_k: u32, stride: u32, sg: u32) -> Emitted {
     done(format!("moe_gather_{experts}_k{top_k}_s{stride}"), k, 3)
 }
 
-/// Gather one expert per workgroup, in input order. Each subgroup scans
-/// consecutive route pairs and gives the matching lanes stable write positions.
-pub fn gather_parallel(experts: u32, top_k: u32, stride: u32, sg: u32) -> Emitted {
-    let mut k = Kernel::new(sg, sg);
-    let state = k.buffer(0, Elem::U32);
-    let routes = k.buffer(1, Elem::U32);
-    let lists = k.buffer(2, Elem::U32);
-    let e = k.flat_group();
-    let lane = k.lane();
-    let ri = k.u(super::types::STATE_ROWS);
-    let rows = k.ld(state, ri);
-    let kk = k.u(top_k);
-    let pairs = k.imul(rows, kk);
-    let ec = k.u(experts);
-    let stride = k.u(stride);
-    let offset = k.imul(e, stride);
-    let offset = k.iadd(ec, offset);
-    let step = k.u(sg);
-    let last = k.u(sg - 1);
-    let zero = k.u(0);
-    let one = k.u(1);
-    let count = k.var_u32(zero);
-    k.for_(zero, pairs, step, |k, first| {
-        let pair = k.iadd(first, lane);
-        let valid = k.ult(pair, pairs);
-        let safe = k.select_u(valid, pair, zero);
-        let row = k.udiv(safe, kk);
-        let slot = k.umod(safe, kk);
-        let route = k.imul(row, kk);
-        let two = k.u(2);
-        let route = k.imul(route, two);
-        let at = k.iadd(route, slot);
-        let chosen = k.ld(routes, at);
-        let chosen = k.select_u(valid, chosen, ec);
-        let hit = k.ieq(chosen, e);
-        let add = k.select_u(hit, one, zero);
-        let rank = k.sg_iscan(add);
-        let before = k.get(count);
-        k.if_(hit, |k| {
-            let at = k.iadd(offset, before);
-            let at = k.iadd(at, rank);
-            let at = k.isub(at, one);
-            k.st(lists, at, pair);
-        });
-        let hits = k.sg_shuffle(rank, last);
-        let after = k.iadd(before, hits);
-        k.set(count, after);
-    });
-    let count = k.get(count);
-    let first = k.ieq(lane, zero);
-    k.if_(first, |k| k.st(lists, e, count));
-    done(format!("moe_gather_parallel_{experts}_k{top_k}_s{stride}"), k, 3)
-}
-
 /// The segments of the grouped GEMM from [`gather`]'s lists: `segs[e]` the first packed row of expert `e` (the counts before it),
 /// `segs[experts + e]` its count, and `pos[pair]` the packed row of each (row, slot) pair (`segs[e] + its rank in e's list`).
 /// Bindings `lists, segs, pos`; one group of `experts` invocations.
 pub fn segments(experts: u32, stride: u32, sg: u32) -> Emitted {
-    segments_tiled(experts, stride, sg, 0, false)
-}
-
-/// With a nonzero tile height, append the inclusive tile-count prefix for every expert.
-pub fn segments_tiled(experts: u32, stride: u32, sg: u32, tile_m: u32, direct_map: bool) -> Emitted {
     assert!(experts.is_multiple_of(sg));
     let mut k = Kernel::new(experts, sg);
     let lists = k.buffer(0, Elem::U32);
@@ -966,25 +907,12 @@ pub fn segments_tiled(experts: u32, stride: u32, sg: u32, tile_m: u32, direct_ma
         let z = k.u(0);
         let acc = k.var_u32(z);
         let (z0, one, ec) = (k.u(0), k.u(1), k.u(experts));
-        let tiled = (tile_m != 0).then(|| k.var_u32(z));
         k.for_(z0, ec, one, |k, i| {
             let c = k.sld(offs, i);
             let a = k.get(acc);
             k.sst(offs, i, a);
             let a2 = k.iadd(a, c);
             k.set(acc, a2);
-            if let Some(tiled) = tiled {
-                let extra = k.u(tile_m - 1);
-                let rounded = k.iadd(c, extra);
-                let tile = k.u(tile_m);
-                let count = k.udiv(rounded, tile);
-                let prefix = k.get(tiled);
-                let prefix = k.iadd(prefix, count);
-                k.set(tiled, prefix);
-                let base = k.u(2 * experts);
-                let index = k.iadd(base, i);
-                k.st(segs, index, prefix);
-            }
         });
     });
     k.barrier();
@@ -993,28 +921,6 @@ pub fn segments_tiled(experts: u32, stride: u32, sg: u32, tile_m: u32, direct_ma
     let ec = k.u(experts);
     let ci = k.iadd(ec, e);
     k.st(segs, ci, cnt);
-    if direct_map {
-        let base = k.u(2 * experts);
-        let prefix_index = k.iadd(base, e);
-        let end = k.ld(segs, prefix_index);
-        let one = k.u(1);
-        let first = k.ieq(e, zero);
-        let previous = k.isub(e, one);
-        let previous = k.select_u(first, zero, previous);
-        let previous_at = k.iadd(base, previous);
-        let previous = k.ld(segs, previous_at);
-        let begin = k.select_u(first, zero, previous);
-        let map = k.u(3 * experts);
-        let two = k.u(2);
-        k.for_(begin, end, one, |k, tile| {
-            let at = k.imul(tile, two);
-            let at = k.iadd(map, at);
-            k.st(segs, at, e);
-            let row_at = k.iadd(at, one);
-            let row_tile = k.isub(tile, begin);
-            k.st(segs, row_at, row_tile);
-        });
-    }
     let sc = k.u(stride);
     let lb = k.imul(e, sc);
     let lb = k.iadd(ec, lb);

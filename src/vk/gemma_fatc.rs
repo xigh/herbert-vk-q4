@@ -69,10 +69,6 @@ pub fn sdpa_tc(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32, s
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem: CoopElem, pv: CoopElem, direct: bool, hg: u32, lazy: bool, prefetch: bool, alias: bool, fine: bool, full: bool, dsplit: u32, v16: bool, s_f16: bool, pvt: bool, pvo: bool, spec: u32, vt: bool, dr: u32, split: u32, held: u32) -> Emitted {
     assert!(split == 0 || (direct && dsplit == 1 && !pvt && spec == 0 && !fine && !full && held > 0 && (split == 2 || dr == 1)), "split {split}: direct, one subgroup a pair, pass 1 without dr");
-    // Experimental global-attention layouts. Both preserve the same FP16 probabilities.
-    let global_split = window == 0 && split != 0;
-    let direct_probability_store = global_split && std::env::var_os("HERBERT_G31_SDPA_DIRECT_P").is_some();
-    let tiled_probabilities = global_split && std::env::var_os("HERBERT_G31_SDPA_TILED_P").is_some();
     assert!(!vt || (direct && !full && !pvt), "vt: the direct path over the transposed V cache");
     assert!(dr == 1 || (direct && dsplit == 1 && !pvt && spec == 0 && (hd / T16).is_multiple_of(dr) && (hd / T16 / dr).is_multiple_of(bk / T16)), "dr {dr}: direct, whole output tile groups a slice");
     // `spec` producer subgroups beside the consumers: K and V in two tiles, V(j) loaded while S(j) is computed, K(j+1) while
@@ -96,21 +92,17 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
     assert!(!direct || (pv == elem && capacity.is_multiple_of(bk)), "direct: P and V as Q and K, a capacity of whole steps");
     assert!(!full || !direct, "full: the vision layout, staged");
     assert!(!pvt || (dsplit == 1 && !direct && !prefetch), "pvt: O^T = V^T·P^T, one subgroup a pair, staged");
-    // One K tile shared across the query-head subgroups in the global score pass.
-    // These dimensions fit within the G31's 48 KiB workgroup-memory limit.
-    let staged_keys = split == 1 && window == 0 && hd == 512 && bk == 32 && qtiles == 1
-        && g <= 8 && sg == 16 && std::env::var_os("HERBERT_G31_SDPA_STAGE_K").is_some();
     let mut k = Kernel::new(wg, sg);
     let st = k.buffer(0, Elem::U32);
     let q = k.buffer(1, Elem::U16);
-    let kc4 = k.buffer(2, if direct && !staged_keys { Elem::U16 } else { Elem::UVec4 });
+    let kc4 = k.buffer(2, if direct { Elem::U16 } else { Elem::UVec4 });
     let vc4 = k.buffer(3, if direct { Elem::U16 } else { Elem::UVec4 });
     let out = k.buffer(4, Elem::U16);
     // `split`: P, the row factors and l between the two passes.
     let gbufs = (split > 0).then(|| (k.buffer(5, if split == 1 { Elem::UVec4 } else { Elem::U16 }), k.buffer(6, Elem::F32), k.buffer(7, Elem::F32)));
     let rs = cells + 1;
     let (kbuf, vbuf) = if direct {
-        (k.shared_vec4(if staged_keys { bk * rs } else { 1 }), k.shared_vec4(1))
+        (k.shared_vec4(1), k.shared_vec4(1))
     } else if alias {
         let b = k.shared_vec4(bk * rs);
         (b, b)
@@ -314,7 +306,7 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
     // The K and V rows of the step at `k0` (zero past the keys of the group), as (staging address, K, V) per word of the thread.
     let load_tile_g = |k: &mut Kernel, k0: rspirv::spirv::Word, part: u32, t: rspirv::spirv::Word, wg: u32| -> Vec<(rspirv::spirv::Word, rspirv::spirv::Word, rspirv::spirv::Word)> {
         let mut v = Vec::new();
-        for x in 0..if direct && !staged_keys { 0 } else { (bk * cells) / wg } {
+        for x in 0..if direct { 0 } else { (bk * cells) / wg } {
             let xc = k.u(x * wg);
             let e = k.iadd(t, xc);
             let j = k.udiv(e, cellsc);
@@ -399,12 +391,7 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
         k.barrier();
     }
     let body = |k: &mut Kernel, k0: rspirv::spirv::Word, phase: u32| {
-        let next = if staged_keys {
-            let keys = load_tile(k, k0, 1);
-            store_tile(k, &keys, 1);
-            k.barrier();
-            None
-        } else if prefetch {
+        let next = if prefetch {
             let n0 = k.iadd(k0, bkc);
             Some(load_tile(k, n0, 0))
         } else if alias {
@@ -473,7 +460,7 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
                         let dcol = k.u(d * 2);
                         let bi = k.iadd(jrow, dcol);
                         k.coop_load_shared(tb, kbuf, bi, true, rs)
-                    } else if direct && !staged_keys {
+                    } else if direct {
                         let o = k.u(j as u32 * T16 * hd + d * T16);
                         let at = k.iadd(kbase, o);
                         k.coop_load(tb, kc4, at, true, hd)
@@ -589,58 +576,36 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
         let cpl8 = k.u(cpl / 8);
         let ho = k.imul(half, cpl8);
         let pa = k.iadd(pa, ho);
-        let packed: Vec<_> = (0..cpl / 8)
-            .map(|u| {
-                let words: Vec<_> = (0..4)
-                    .map(|w| {
-                        let lo = bits[(u * 8 + 2 * w) as usize];
-                        let hi = bits[(u * 8 + 2 * w + 1) as usize];
-                        let hi = k.shl(hi, s16);
-                        k.or(lo, hi)
-                    })
-                    .collect();
-                k.uvec4([words[0], words[1], words[2], words[3]])
-            })
-            .collect();
-        if !direct_probability_store || split != 1 {
-            for (u, &v) in packed.iter().enumerate() {
-                let uc = k.u(u as u32);
-                let at = k.iadd(pa, uc);
-                k.sst(pscr, at, v);
-            }
+        for u in 0..cpl / 8 {
+            let words: Vec<_> = (0..4)
+                .map(|w| {
+                    let lo = bits[(u * 8 + 2 * w) as usize];
+                    let hi = bits[(u * 8 + 2 * w + 1) as usize];
+                    let hi = k.shl(hi, s16);
+                    k.or(lo, hi)
+                })
+                .collect();
+            let v = k.uvec4([words[0], words[1], words[2], words[3]]);
+            let uc = k.u(u);
+            let at = k.iadd(pa, uc);
+            k.sst(pscr, at, v);
         }
         k.sg_barrier();
         if split == 1 {
-            // Pass 1: the lane's half row of P and this step's factor.
+            // Pass 1: the lane's half row of P (its `cpl` keys from `k0 + c0`, `cpl / 8` vectors) and this step's factor.
             let (pgb, cg, _) = gbufs.expect("split buffers");
             k.if_(row_in, |k| {
                 let capc = k.u(capacity);
-                let base = if tiled_probabilities {
-                    // [head][key step][query row][key within step].
-                    let head_stride = k.u(held * capacity);
-                    let head = k.imul(h, head_stride);
-                    let held_const = k.u(held);
-                    let step = k.imul(k0, held_const);
-                    let query = k.imul(row, bkc);
-                    let at = k.iadd(head, step);
-                    let at = k.iadd(at, query);
-                    k.iadd(at, c0)
-                } else {
-                    let at = k.imul(hrow, capc);
-                    k.iadd(at, kc0)
-                };
+                let base = k.imul(hrow, capc);
+                let base = k.iadd(base, kc0);
                 let eight = k.u(8);
                 let base = k.udiv(base, eight);
-                for (u, &v) in packed.iter().enumerate() {
-                    let uc = k.u(u as u32);
-                    let v = if direct_probability_store {
-                        v
-                    } else {
-                        let at = k.iadd(pa, uc);
-                        k.sld(pscr, at)
-                    };
-                    let at = k.iadd(base, uc);
-                    k.st(pgb, at, v);
+                for u in 0..cpl / 8 {
+                    let uc = k.u(u);
+                    let at = k.iadd(pa, uc);
+                    let v = k.sld(pscr, at);
+                    let g = k.iadd(base, uc);
+                    k.st(pgb, g, v);
                 }
                 let first = k.ieq(half, zero_u);
                 k.if_(first, |k| k.st(cg, step_ix, corr));
@@ -681,25 +646,15 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
                     // O = P·V, or with `pvt` O^T = V^T·P^T: P as the column-major B, V as the column-major A, both read the way K^T is.
                     if let (2, Some((pgb, _, _))) = (split, gbufs) {
                         // Pass 2: P of the tile's rows `r0 ..` and keys `k0 + 16 j ..` as pass 1 wrote it.
-                        let (at, stride) = if tiled_probabilities {
-                            let head_stride = k.u(held * capacity);
-                            let head = k.imul(h, head_stride);
-                            let held_const = k.u(held);
-                            let step = k.imul(k0, held_const);
-                            let query = k.imul(r0, bkc);
-                            let at = k.iadd(head, step);
-                            (k.iadd(at, query), bk)
-                        } else {
-                            let hc = k.u(held);
-                            let x = k.imul(h, hc);
-                            let x = k.iadd(x, r0);
-                            let capc = k.u(capacity);
-                            let x = k.imul(x, capc);
-                            (k.iadd(x, k0), capacity)
-                        };
+                        let hc = k.u(held);
+                        let x = k.imul(h, hc);
+                        let x = k.iadd(x, r0);
+                        let capc = k.u(capacity);
+                        let x = k.imul(x, capc);
+                        let x = k.iadd(x, k0);
                         let jo = k.u(j * T16);
-                        let at = k.iadd(at, jo);
-                        k.coop_load(tpa, pgb, at, false, stride)
+                        let x = k.iadd(x, jo);
+                        k.coop_load(tpa, pgb, x, false, capacity)
                     } else if pvt {
                         k.coop_load_shared(tpb, pscr, at, true, pr)
                     } else {
@@ -780,7 +735,7 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
             k.barrier();
             store_tile(k, &next, 0);
             k.barrier();
-        } else if !direct || staged_keys {
+        } else if !direct {
             k.barrier();
         } else {
             k.sg_barrier();
@@ -948,10 +903,6 @@ pub fn sdpa_tc_vt(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32
         k.if_(is_cons, post);
     }
     let tag = format!("{}{}{}{}{}{}{}{}{}{}{}{}", if pvo { "_pvo" } else { "" }, if pvt { "_pvt" } else { "" }, if s_f16 && elem == CoopElem::F16 { "_s16" } else { "" }, if dsplit > 1 { "_ds2" } else { "" }, if fine && bk == 32 { "_fine" } else { "" }, if prefetch { "_pre" } else { "" }, if lazy { "_lz" } else { "" }, if g < gall { format!("_hg{g}") } else { String::new() }, if direct { "_dir" } else { "" }, if qtiles > 1 { format!("_q{qtiles}") } else { String::new() }, if qreg { "_qr" } else { "" }, if spec > 0 { format!("_sp{spec}") } else { String::new() }) + if tm != T16 { "_m8" } else { "" } + if vt { "_vt" } else { "" } + &if dr > 1 { format!("_dr{dr}") } else { String::new() } + &if split > 0 { format!("_g{split}r{held}") } else { String::new() };
-    let tag = tag
-        + if direct_probability_store { "_pdirect" } else { "" }
-        + if tiled_probabilities { "_ptiled" } else { "" }
-        + if staged_keys { "_kstaged" } else { "" };
     done(format!("g_sdpa_tc_h{heads}kv{kv_heads}d{hd}c{capacity}w{window}_k{bk}{tag}{}", if elem == CoopElem::F16 { "_f16" } else if pv == CoopElem::F16 { "_pv16" } else { "" }), k, if split > 0 { 8 } else { 5 })
 }
 
