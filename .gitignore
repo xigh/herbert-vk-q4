@@ -1,0 +1,7 @@
+/target/
+.DS_Store
+*.safetensors
+*.gguf
+*.hvkq4
+*.kld
+*.kld.nll

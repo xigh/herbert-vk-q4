@@ -1,0 +1,191 @@
+{%- macro render_typescript_type(param_spec, required_params, is_nullable=false) -%}
+    {%- if param_spec.type == "array" -%}
+        {%- if param_spec['items'] -%}
+            {%- if param_spec['items']['type'] == "string" -%}
+                {{- "string[]" }}
+            {%- elif param_spec['items']['type'] == "number" -%}
+                {{- "number[]" }}
+            {%- elif param_spec['items']['type'] == "integer" -%}
+                {{- "number[]" }}
+            {%- elif param_spec['items']['type'] == "boolean" -%}
+                {{- "boolean[]" }}
+            {%- else -%}
+                {%- set inner_type = render_typescript_type(param_spec['items'], required_params) -%}
+                {%- if inner_type == "object | object" or inner_type|length > 50 -%}
+                    {{- "any[]" }}
+                {%- else -%}
+                    {{- inner_type + "[]" }}
+                {%- endif -%}
+            {%- endif -%}
+            {%- if param_spec.nullable -%}
+                {{- " | null" }}
+            {%- endif -%}
+        {%- else -%}
+            {{- "any[]" }}
+            {%- if param_spec.nullable -%}
+                {{- " | null" }}
+            {%- endif -%}
+        {%- endif -%}
+    {%- elif param_spec.type is defined and param_spec.type is iterable and param_spec.type is not string and param_spec.type is not mapping and param_spec.type[0] is defined -%}
+        {#- Handle array of types like ["object", "object"] from Union[dict, list] #}
+        {%- if param_spec.type | length > 1 -%}
+            {{- param_spec.type | join(" | ") }}
+        {%- else -%}
+            {{- param_spec.type[0] }}
+        {%- endif -%}
+    {%- elif param_spec.oneOf -%}
+        {#- Handle oneOf schemas - check for complex unions and fallback to any #}
+        {%- set has_object_variants = false -%}
+        {%- for variant in param_spec.oneOf -%}
+            {%- if variant.type == "object" -%}
+                {%- set has_object_variants = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+        {%- if has_object_variants and param_spec.oneOf|length > 1 -%}
+            {{- "any" }}
+        {%- else -%}
+            {%- for variant in param_spec.oneOf -%}
+                {{- render_typescript_type(variant, required_params) -}}
+                {%- if variant.description %}
+                    {{- "// " + variant.description }}
+                {%- endif -%}
+                {%- if variant.default is defined %}
+                    {{ "// default: " + variant.default|tojson }}
+                {%- endif -%}
+                {%- if not loop.last %}
+                    {{- " | " }}
+                {% endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- elif param_spec.type == "string" -%}
+        {%- if param_spec.enum -%}
+            {{- '"' + param_spec.enum|join('" | "') + '"' -}}
+        {%- else -%}
+            {{- "string" }}
+            {%- if param_spec.nullable %}
+                {{- " | null" }}
+            {%- endif -%}
+        {%- endif -%}
+    {%- elif param_spec.type == "number" -%}
+        {{- "number" }}
+    {%- elif param_spec.type == "integer" -%}
+        {{- "number" }}
+    {%- elif param_spec.type == "boolean" -%}
+        {{- "boolean" }}
+    {%- elif param_spec.type == "object" -%}
+        {%- if param_spec.properties -%}
+            {{- "{\n" }}
+            {%- for prop_name, prop_spec in param_spec.properties.items() -%}
+                {{- prop_name -}}
+                {%- if prop_name not in (param_spec.required or []) -%}
+                    {{- "?" }}
+                {%- endif -%}
+                {{- ": " }}
+                {{ render_typescript_type(prop_spec, param_spec.required or []) }}
+                {%- if not loop.last -%}
+                    {{-", " }}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- "}" }}
+        {%- else -%}
+            {{- "object" }}
+        {%- endif -%}
+    {%- else -%}
+        {{- "any" }}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- macro render_tools(tools) -%}
+    {%- for t in tools %}
+        {%- set tool = t.function if t.function is defined else t %}
+        {{- "// " + (tool.description or "") + "\n" }}
+        {{- "type "+ tool.name + " = " }}
+        {%- if tool.parameters and tool.parameters.properties %}
+            {{- "(_: {\n" }}
+            {%- for param_name, param_spec in tool.parameters.properties.items() %}
+                {%- if param_spec.description %}
+                    {{- "// " + param_spec.description + "\n" }}
+                {%- endif %}
+                {{- param_name }}
+                {%- if param_name not in (tool.parameters.required or []) -%}
+                    {{- "?" }}
+                {%- endif -%}
+                {{- ": " }}
+                {{- render_typescript_type(param_spec, tool.parameters.required or []) }}
+                {%- if param_spec.default is defined -%}
+                    {%- if param_spec.enum %}
+                        {{- ", // default: " + param_spec.default }}
+                    {%- elif param_spec.oneOf %}
+                        {{- "// default: " + param_spec.default }}
+                    {%- else %}
+                        {{- ", // default: " + param_spec.default|tojson }}
+                    {%- endif -%}
+                {%- endif -%}
+                {%- if not loop.last %}
+                    {{- ",\n" }}
+                {%- else %}
+                    {{- "\n" }}
+                {%- endif -%}
+            {%- endfor %}
+            {{- "}) => any;" }}
+        {%- else -%}
+            {{- "() => any;" }}
+        {%- endif -%}
+        {%- if not loop.last -%}
+            {{- "\n" }}
+        {%- endif -%}
+    {%- endfor %}
+{%- endmacro -%}
+
+{#- Apertus v1.1 (1.5B), adapted for OpenAI-format messages by herbert-chat. The structure is the 1.5B's own
+    chat_template.jinja: a system block, a developer block (`Deliberation`, `Tool Capabilities`), the user turns, and
+    one assistant turn whose blocks are its text, its calls `<SPECIAL_71>[{"NAME": ARGS}]<SPECIAL_72>` and their
+    outputs `[OUT, …]`, which the assistant continues after. The 1.5B's template takes the tools already formatted
+    (`formatted_tools`): they are rendered here as Apertus-8B-Instruct-2509's template renders them (TypeScript
+    types). A `tool` message is an output block of the open assistant turn. -#}
+{{- bos_token -}}
+{%- set ns = namespace(in_assistant=false, in_tool=false, last_tool=false) -%}
+{%- if messages and messages[0].role == 'system' -%}
+    {{- '<SPECIAL_61>' + messages[0].content + '<SPECIAL_62>' -}}
+    {%- set loop_messages = messages[1:] -%}
+{%- else -%}
+    {{- '<SPECIAL_61><SPECIAL_62>' -}}
+    {%- set loop_messages = messages -%}
+{%- endif -%}
+{{- '<SPECIAL_63>Deliberation: ' + ('enabled' if enable_thinking else 'disabled') + '\n' -}}
+{%- if tools -%}
+    {{- 'Tool Capabilities:\n' + render_tools(tools) -}}
+{%- else -%}
+    {{- 'Tool Capabilities: disabled' -}}
+{%- endif -%}
+{{- '<SPECIAL_64>' -}}
+{%- for message in loop_messages -%}
+    {%- if message.role == 'user' -%}
+        {%- if ns.in_tool -%}{{- ']' -}}{%- set ns.in_tool = false -%}{%- endif -%}
+        {%- if ns.in_assistant -%}{{- '<SPECIAL_68>' -}}{%- set ns.in_assistant = false -%}{%- endif -%}
+        {{- '<SPECIAL_65>' + message.content + '<SPECIAL_66>' -}}
+        {%- set ns.last_tool = false -%}
+    {%- elif message.role == 'assistant' -%}
+        {%- if ns.in_tool -%}{{- ']' -}}{%- set ns.in_tool = false -%}{%- endif -%}
+        {%- if not ns.in_assistant -%}{{- '<SPECIAL_67>' -}}{%- set ns.in_assistant = true -%}{%- endif -%}
+        {%- if message.content is string -%}{{- message.content -}}{%- endif -%}
+        {%- if message.tool_calls -%}
+            {{- '<SPECIAL_71>[' -}}
+            {%- for tool_call in message.tool_calls -%}
+                {%- set f = tool_call.function if tool_call.function is defined else tool_call -%}
+                {{- '{"' + f.name + '": ' + (f.arguments | tojson) + '}' -}}
+                {%- if not loop.last -%}{{- ', ' -}}{%- endif -%}
+            {%- endfor -%}
+            {{- ']<SPECIAL_72>' -}}
+        {%- elif not loop.last -%}
+            {{- '<SPECIAL_68>' -}}{%- set ns.in_assistant = false -%}
+        {%- endif -%}
+        {%- set ns.last_tool = false -%}
+    {%- elif message.role == 'tool' -%}
+        {%- if not ns.in_tool -%}{{- '[' -}}{%- set ns.in_tool = true -%}{%- else -%}{{- ', ' -}}{%- endif -%}
+        {{- message.content -}}
+        {%- set ns.last_tool = true -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if ns.in_tool -%}{{- ']' -}}{%- endif -%}
+{%- if add_generation_prompt and not ns.in_assistant -%}{{- '<SPECIAL_67>' -}}{%- endif -%}

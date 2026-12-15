@@ -1,0 +1,79 @@
+[package]
+name = "herbert-vk-q4"
+version = "0.1.0"
+edition = "2021"
+authors = ["Philippe Anel <philippe@dremml.com>"]
+license = "MIT"
+description = "Qwen3.5 in f16 (or bf16) on Vulkan: every compute kernel is SPIR-V emitted at start-up"
+
+[lib]
+name = "herbert_vk"
+path = "src/lib.rs"
+
+[[bin]]
+name = "herbert-vk-chat"
+path = "src/bin/herbert-vk-chat.rs"
+
+[[bin]]
+name = "herbert-vk-ids"
+path = "src/bin/herbert-vk-ids.rs"
+
+[[bin]]
+name = "herbert-vk-probe"
+path = "src/bin/herbert-vk-probe.rs"
+
+[[bin]]
+name = "herbert-vk-ppl"
+path = "src/bin/herbert-vk-ppl.rs"
+
+[[bin]]
+name = "herbert-vk-kld"
+path = "src/bin/herbert-vk-kld.rs"
+
+[[bin]]
+name = "herbert-vk-olala"
+path = "src/bin/herbert-vk-olala.rs"
+
+[dependencies]
+ash = "0.38"
+rspirv = "0.13"
+memmap2 = "0.9"
+safetensors = "0.4.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+half = "2.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+thiserror = "1.0"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+# What the four engines share about a model (the template, the answer's parser, the sampler, the detokenization, the
+# load's progress) and the llama-server API in front of them (feature `serve`).
+herbert-chat = { path = "herbert-chat" }
+herbert-serve = { path = "herbert-serve", optional = true }
+# The bench server (feature `serve`), left out of the default build.
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"], optional = true }
+tokio-stream = { version = "0.1", optional = true }
+
+[features]
+default = ["bf16", "f16"]
+# The activations and states the DeltaNet keeps between kernels (projection,
+# conv, recurrence output, the two states) in bf16 instead of f32.
+bf16 = []
+# The engine's 16-bit format is IEEE f16 instead of bf16: the weights (converted at load,
+# rounded to nearest even), the 16-bit activations and states, the KV cache, the logits and
+# the cooperative matrices. Without it, the engine is herbert-vk-bf16's, bit for bit.
+f16 = ["herbert-chat/f16"]
+# herbert-vk-serve: the Anthropic Messages API over HTTP, for a bench that times every engine with the same client;
+# herbert-vk-llama-serve: llama-server's API (chat completions, tools, thinking) for Gemma 4 and Qwen3.5 (herbert-serve).
+serve = ["dep:axum", "dep:tokio", "dep:tokio-stream", "dep:herbert-serve", "serde_json/preserve_order"]
+
+[[bin]]
+name = "herbert-vk-serve"
+required-features = ["serve"]
+
+[[bin]]
+name = "herbert-vk-llama-serve"
+required-features = ["serve"]
+
+[profile.release]
+opt-level = 3

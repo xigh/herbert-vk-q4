@@ -1,0 +1,22 @@
+[package]
+name = "herbert-chat"
+version = "0.1.0"
+edition = "2021"
+authors = ["Philippe Anel <philippe@dremml.com>"]
+license = "MIT"
+description = "What every herbert engine shares about a model, not about its device: the chat template, the output of each family split into content, thinking and tool calls, the sampler, the streaming detokenization, the load's progress"
+
+[dependencies]
+half = "2.3"
+# The keys of a tool's schema keep their order (Python's `json.dumps`) when the server turns on `serde_json/preserve_order`.
+serde_json = "1.0"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+minijinja = { version = "2", features = ["json", "builtins", "macros", "multi_template", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+
+[features]
+# The engine's 16-bit format is IEEE f16 instead of bf16 (the logits the sampler reads): the engine's own `f16` turns it on.
+f16 = []
+
+[dev-dependencies]
+serde_json = { version = "1.0", features = ["preserve_order"] }
