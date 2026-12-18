@@ -1568,25 +1568,33 @@ mod tests {
             b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
         };
         let mut bad = 0;
+        // A fixed-width device (e.g. NVIDIA) cannot create an SG16 pipeline.
+        // Include the selected width even when neither optional width is available.
+        let mut widths = vec![gpu.subgroup];
         for sg in [16u32, 32] {
-        eprintln!("subgroup {sg}");
-        let a = run(&mut arena, &route_qwen(e, k, true, sg));
-        for (name, em) in [("rank", route_qwen_rank(e, k, true, sg)), ("sg", route_qwen_sg(e, k, true, sg))] {
-        let b = run(&mut arena, &em);
-        for r in 0..rows {
-            let (x, y) = (&a[r * 16..r * 16 + 16], &b[r * 16..r * 16 + 16]);
-            if x[..8] != y[..8] {
-                eprintln!("row {r}: DIFFERENT EXPERTS");
+            if gpu.require_subgroup && (gpu.min_subgroup..=gpu.max_subgroup).contains(&sg) && sg != gpu.subgroup {
+                widths.push(sg);
             }
-            if x != y {
-                bad += 1;
-                if bad <= 4 {
-                    eprintln!("row {r}: scan ids {:?} w {:?}", &x[..8], x[8..].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
-                    eprintln!("row {r}: {name} ids {:?} w {:?}", &y[..8], y[8..].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
+        }
+        for sg in widths {
+            eprintln!("subgroup {sg}");
+            let a = run(&mut arena, &route_qwen(e, k, true, sg));
+            for (name, em) in [("rank", route_qwen_rank(e, k, true, sg)), ("sg", route_qwen_sg(e, k, true, sg))] {
+                let b = run(&mut arena, &em);
+                for r in 0..rows {
+                    let (x, y) = (&a[r * 16..r * 16 + 16], &b[r * 16..r * 16 + 16]);
+                    if x[..8] != y[..8] {
+                        eprintln!("row {r}: DIFFERENT EXPERTS");
+                    }
+                    if x != y {
+                        bad += 1;
+                        if bad <= 4 {
+                            eprintln!("row {r}: scan ids {:?} w {:?}", &x[..8], x[8..].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
+                            eprintln!("row {r}: {name} ids {:?} w {:?}", &y[..8], y[8..].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>());
+                        }
+                    }
                 }
             }
-        }
-        }
         }
         arena.destroy(&gpu);
         assert_eq!(bad, 0, "{bad} of {rows} rows differ");
