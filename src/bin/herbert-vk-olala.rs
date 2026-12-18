@@ -16,10 +16,14 @@
 //!   --force F    teacher forcing: the ids fed after each step are those of F (a JSON array, or an object with "ids"),
 //!                not the greedy ones; the written ids stay the greedy ones (the argmax of each step)
 //!   --logits F   the full logits of every step, f32 `[gen][vocab]`
+//!   --q8         all 14 candidate families in Q8, other tensors unchanged
+//!   --q8-for A,B use Q8 for these families, including under --q4 or --q4-all
+//!   --q8-group N 16, 32 or 64 weights per f32 scale (default 64), SIMT by default
 //!   --q4         the candidates of OLALA.md §6 in Q4_0 (absmax grid per block of 32 along k, an f16 scale; activations
 //!                stay bf16); mixer_proj, fc_2, output_experts and up_proj stay bf16 (OLALA.md §9)
 //!   --q4-all     with --q4, those four in Q4_0 too (measurement only: full Q4 breaks the answer at the 2nd id)
 //!   --q4-keep A,B  more candidates kept bf16 with --q4 (names of `Q4_CANDIDATES`)
+//!   --q4-source F reuse a read-only --q4-all cache for a subset of Q4 matrices
 //!   --q4-cache F with --q4, the Q4_0 bytes read from F when it holds them for this checkpoint and set, else written there
 
 use herbert_vk::vk::olala::{OlalaEngine, OlalaOptions};
@@ -72,9 +76,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 force = Some(serde_json::from_value(a)?);
             }
             "--logits" => logits_file = Some(v()?),
+            "--q8" => o.q8.extend(herbert_vk::vk::olala::Q4_CANDIDATES.map(String::from)),
+            "--q8-group" => o.q8_group = v()?.parse()?,
+            "--q8-for" => o.q8.extend(v()?.split(',').map(String::from)),
             "--q4" => o.q4 = true,
             "--q4-all" => q4_all = true,
             "--q4-keep" => o.keep16.extend(v()?.split(',').map(|s| s.to_string())),
+            "--q4-source" => o.q4_source = Some(v()?.into()),
             "--q4-cache" => o.q4_cache = Some(v()?.into()),
             _ => return Err(format!("unknown argument {a}").into()),
         }
@@ -84,7 +92,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if o.q4 && !q4_all {
         for k in herbert_vk::vk::olala::Q4_PROTECT {
-            if !o.keep16.iter().any(|x| x == k) {
+            if !o.is_q8(k) && !o.keep16.iter().any(|x| x == k) {
                 o.keep16.push(k.to_string());
             }
         }

@@ -82,3 +82,26 @@ target/release/herbert-nemochonk "$NANO_DIR" --prompt "What is 12 times 7?" --ma
 target/release/herbert-nemochonk "$NANO_DIR" --prompt "Describe this picture." --image image.png --max-tokens 64
 target/release/herbert-nemochonk "$NANO_DIR" --prompt "Count to ten." --mtp --max-tokens 32
 ```
+
+## Olala mini 7A1B on Vulkan
+
+The `herbert-vk-olala` command takes a BF16 checkpoint and a JSON array of prompt IDs. It packs weights at load time. The flags below apply to this command only. They leave the Gemma server unchanged.
+
+```sh
+cargo build --locked --release --bin herbert-vk-olala
+bin=target/release/herbert-vk-olala
+"$bin" "$MODEL" --device amd --ids prompt.json --block 512 --gen 128 --q8 --q8-group 16
+families=in_proj,in_proj_dyn,c_q,W_B_k,W_B_v,gate_proj,mixer_proj,down_proj,up_proj,experts,output_experts,fc_1,fc_2
+"$bin" "$MODEL" --device amd --ids prompt.json --block 512 --gen 128 \
+  --q4 --q4-all --q8-for "$families" --q8-group 16
+```
+
+The first example uses signed Q8 for all 14 candidate weight families. The second keeps only the output head (`lm_head`) in Q4 among these families. Each group of 16, 32 or 64 weights shares one FP32 scale equal to the maximum absolute value divided by 127. The default group size is 64. Embeddings, routing, recurrent states and the KV cache retain their original formats.
+
+* Omit quantization flags for the BF16 reference. The existing `--q4` preset protects four families in BF16. Explicit `--q8-for` selections take priority over that preset. A family cannot also appear in `--q4-keep`.
+* Select `in_proj,in_proj_dyn` together. The same applies to `c_q,W_B_k,W_B_v,gate_proj`. Each set shares one packed matrix.
+* Use `--q4-source FILE` to read a full `--q4 --q4-all --q4-cache FILE` cache without rewriting it. A mismatched checkpoint fails validation.
+* Q8 uses SIMT by default. Set `HERBERT_VK_OLALA_Q8_CM=1` for experimental scaled FP16 cooperative prefill with FP32 accumulation, group 32 or 64 and a supported 16×16×16 tile. Rounding can affect routing and logits. Check against the reference on the target device.
+* For paired comparisons pass the same `--force continuation.json` and distinct `--logits FILE` paths to both commands. Each file contains one FP32 vector over the full vocabulary per position.
+
+Run the GPU checks with `HERBERT_VK_DEVICE=780M cargo test --locked --release --lib olala_tests -- --nocapture --test-threads=1`. Set the device substring to match your GPU. Check the output for skipped tests.

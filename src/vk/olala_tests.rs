@@ -797,3 +797,145 @@ fn q4_against_f64() {
         }
     }
 }
+
+/// Exactly representable Q8 weights so that a single addressing/sign/scale
+/// error breaks equality with the same reduction tree on BF16 weights.
+#[test]
+fn q8_dense_and_experts_exact_grid() {
+    let Some(mut h) = H::new() else { return };
+    let sg = h.gpu.subgroup;
+    let c = real_dims();
+    let (ne, kk) = (c.moe.experts, c.moe.top_k);
+    let (t, k, n) = (17usize, 384usize, 33usize);
+    let m = t * kk;
+    let mut rng = Rng(87);
+    let mut x: Vec<_> = (0..t * k).map(|_| rb(rng.f())).collect();
+    x[31] = rb(1e14);
+    x[k + 61] = rb(-1e9);
+    let xb = h.up16(&x);
+    let prm = h.upu(&[t as u32, 0, m as u32, 1]);
+    let ib = h.upu(&(0..m).map(|i| ((i * 51 + 255) % ne) as u32).collect::<Vec<_>>());
+    let rt = 8;
+    let tab = h.upu(&vec![0; ok::ex_table_words(&c, t as u32, rt)]);
+    h.run(&ok::moe_sort(&c, t as u32, rt, sg), &[prm, ib, tab], 1);
+    let (ku, nu, tu) = (k as u32, n as u32, t as u32);
+    for g in [16, 32, 64] {
+        let w: Vec<u16> = (0..ne * n * k).map(|i| {
+            let code = if i % g == 0 { -127.0 } else { (rng.f() * 127.).round() };
+            rb(code * 2f64.powi((i / g % 8) as i32 - 11))
+        }).collect();
+        let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let bf = h.up16(&w);
+        let q = h.up(&super::quant::quantize_olala_q8(&raw, g));
+        let qd = h.up(&super::quant::quantize_olala_q8(&raw[..2 * n * k], g));
+        let g = g as u32;
+        for tiled in [false, true] {
+            let y = h.upf(&vec![f32::NAN; n * t]);
+            let z = h.upf(&vec![f32::NAN; n * t]);
+            for (gb, weights, output) in [(0, bf, y), (g, qd, z)] {
+                let (shader, groups) = if tiled {
+                    (ok::gemm_w_mixed(ku, nu, 0, false, true, Epi::None, gb != 0, None, sg, gb), ok::gemm_groups(nu, tu))
+                } else {
+                    (ok::linear_w_mixed(ku, nu, 0, false, true, Epi::None, None, (gb != 0).then_some(1), None, sg, gb), ok::linear_groups(nu, tu))
+                };
+                h.run(&shader, &[prm, xb, weights, output], groups);
+            }
+            assert_eq!(H::downf(y, n * t), H::downf(z, n * t), "dense g{g} tiled {tiled}");
+        }
+        let y = h.up16(&vec![0xffff; n * m]);
+        let z = h.up16(&vec![0xffff; n * m]);
+        let u = h.up16(&vec![0xffff; n * m]);
+        for (gb, weights, output) in [(0, bf, y), (g, q, z)] {
+            let shader = ok::linear_w_mixed(ku, nu, 2, false, false, Epi::None, Some(kk as u32), (gb != 0).then_some(ne as u32), None, sg, gb);
+            h.run(&shader, &[prm, xb, weights, output, ib], ok::linear_groups(nu, m as u32));
+        }
+        let shader = ok::linear_ex_w_mixed(&c, ku, nu, tu, rt, Epi::None, kk as u32, true, sg, g);
+        h.run(&shader, &[prm, xb, q, u, tab], ok::ex_tiles_max(m as u32, ne as u32, rt) * nu.div_ceil(ok::LIN_ROWS));
+        assert_eq!(H::down16(y, n * m), H::down16(z, n * m));
+        assert_eq!(H::down16(y, n * m), H::down16(u, n * m));
+    }
+}
+
+#[test]
+fn q8_family_consistency() {
+    let mut o = super::olala::OlalaOptions::default();
+    for family in ["in_proj", "gate_proj", "W_B_k", "W_B_v", "invalid"] {
+        o.q8 = vec![family.into()];
+        assert!(o.q8_sites().is_err());
+    }
+    o.q4 = true;
+    o.q8 = vec!["experts".into(), "lm_head".into()];
+    assert_eq!(o.q8_sites().unwrap(), ["ex_in", "head"].into_iter().collect());
+    assert!(o.q4_sites().unwrap().is_disjoint(&o.q8_sites().unwrap()));
+    o.keep16 = vec!["experts".into()];
+    assert!(o.q8_sites().is_err());
+}
+
+/// Integer-valued rows with exact Q8 scales 1/2/4/8. All partial sums
+/// fit in the f32 significand. SIMT is exact here. The RDNA3 matrix
+/// operation may differ even here, so also check against the exact CPU
+/// sum using the existing gemm_cm_h_scale_cases error bound.
+#[test]
+fn q8_cooperative_exact_grid() {
+    let Some(mut h) = H::new() else { return };
+    if !super::olala::cm16_h16_for(&h.gpu) { eprintln!("SKIPPED: no suitable f16 cooperative tile"); return; }
+    let sg = h.gpu.subgroup;
+    let c = real_dims();
+    let (ne, kk) = (c.moe.experts, c.moe.top_k);
+    let (t, k, n) = (35usize, 384usize, 70usize);
+    let (tu, ku, nu) = (t as u32, k as u32, n as u32);
+    let m = t * kk;
+    let rt = ok::EX_CM_RT;
+    let mut rng = Rng(51);
+    let x: Vec<_> = (0..t * k).map(|_| rb((rng.f() * 5.).round())).collect();
+    let xb = h.up16(&x);
+    let prm = h.upu(&[tu, 0, m as u32, 1]);
+    let ids = (0..m).map(|i| [3, 5, 255, 0, 7, 81][i % 6]).collect::<Vec<_>>();
+    let ib = h.upu(&ids);
+    let tab = h.upu(&vec![0; ok::ex_table_words(&c, tu, rt)]);
+    h.run(&ok::moe_sort(&c, tu, rt, sg), &[prm, ib, tab], 1);
+    for g in [32, 64] {
+        let w: Vec<u16> = (0..ne * n * k).map(|i| {
+            let code = if i % g == 0 { 127. } else { (rng.f() * 127.).round() };
+            rb(code * 2f64.powi((i / g % 4) as i32))
+        }).collect();
+        let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let bfbuf = h.up16(&w);
+        let q = h.up(&super::quant::quantize_olala_q8(&raw, g));
+        let qd = h.up(&super::quant::quantize_olala_q8(&raw[..2 * n * k], g));
+        let y = h.upf(&vec![f32::NAN; n * t]);
+        let z = h.upf(&vec![f32::NAN; n * t]);
+        h.run(&ok::linear(ku, nu, 0, false, true, Epi::None, None, sg), &[prm, xb, bfbuf, y], ok::linear_groups(nu, tu));
+        h.run(&ok::gemm_cm_h_mixed(ku, nu, 0, true, Epi::None, true, None, 1, sg, g as u32), &[prm, xb, qd, z], ok::gemm_cm_groups(nu, tu, 1));
+        let check = |simt: Vec<f64>, cm: Vec<f64>, experts: bool| {
+            let mut max_err = 0f64;
+            let mut mismatches = 0;
+            let mut max_norm = 0f64;
+            for (i, (&a, &b)) in simt.iter().zip(&cm).enumerate() {
+                let row = i / n;
+                let (r, e) = if experts { (row / kk, ids[row] as usize) } else { (row, 0) };
+                let (mut sum, mut mag) = (0i64, 0i64);
+                for j in 0..k {
+                    let p = bf(x[r*k+j]) as i64 * bf(w[(e*n+i%n)*k+j]) as i64;
+                    sum += p;
+                    mag += p.abs();
+                }
+                let want = sum as f64;
+                assert_eq!(a, if experts { bf(rb(want)) } else { want });
+                let tol = (mag as f64) * 2f64.powi(-20) + if experts { want.abs() * 2f64.powi(-8) } else { 0.0 };
+                assert!((b-want).abs() <= tol, "g{g}, experts={experts}, i={i}, want={want}, got={b}, tol={tol}");
+                max_norm = max_norm.max((b-want).abs() / (mag as f64).max(1.0));
+                max_err = max_err.max((a-b).abs());
+                mismatches += usize::from(a != b);
+            }
+            eprintln!("[q8cm] g={g} experts={experts} mismatches={mismatches}/{} max_vs_simt={max_err} max_error_over_sum_abs={max_norm}", simt.len());
+        };
+        check(H::downf(y, n * t), H::downf(z, n * t), false);
+        let y = h.up16(&vec![0xffff; n * m]);
+        let z = h.up16(&vec![0xffff; n * m]);
+        h.run(&ok::linear(ku, nu, 2, false, false, Epi::None, Some(kk as u32), sg), &[prm, xb, bfbuf, y, ib], ok::linear_groups(nu, m as u32));
+        let shader = ok::ex_cm_h_mixed(&c, ku, nu, tu, Epi::None, kk as u32, true, sg, g as u32);
+        h.run(&shader, &[prm, xb, q, z, tab], ok::ex_tiles_max(m as u32, ne as u32, rt) * nu.div_ceil(64));
+        check(H::down16(y, n * m), H::down16(z, n * m), true);
+    }
+}

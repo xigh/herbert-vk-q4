@@ -228,6 +228,56 @@ fn q4_word8(k: &mut Kernel, w: crate::spv::Buf, so: u32, wa: Word) -> Vec<Word> 
         .collect()
 }
 
+
+/// Four or eight signed bytes from a contiguous Q8 matrix. `at` is a
+/// multiple of count, so even the last read stays in one scale group.
+fn q8_values(k: &mut Kernel, w: crate::spv::Buf, at: Word, n: u32, group: u32, count: u32) -> Vec<Word> {
+    let d = q8_scale(k, w, at, n, group);
+    q8_codes(k, w, at, count).into_iter().map(|f| k.fmul(f, d)).collect()
+}
+
+fn q8_scale(k: &mut Kernel, w: crate::spv::Buf, at: Word, n: u32, group: u32) -> Word {
+    let shift = k.u(group.trailing_zeros());
+    let bi = k.shr(at, shift);
+    let base = k.u(n / 4);
+    let offset = k.iadd(base, bi);
+    let bits = k.ld(w, offset);
+    k.bits_to_f(bits)
+}
+
+fn q8_codes(k: &mut Kernel, w: crate::spv::Buf, at: Word, count: u32) -> Vec<Word> {
+    let two = k.u(2);
+    let start = k.shr(at, two);
+    let mask = k.u(255);
+    let sign = k.u(128);
+    let mut vals = Vec::with_capacity(count as usize);
+    for j in 0..count / 4 {
+        let off = k.u(j);
+        let addr = k.iadd(start, off);
+        let word = k.ld(w, addr);
+        for i in 0..4 {
+            let sh = k.u(i * 8);
+            let v = k.shr(word, sh);
+            let v = k.and(v, mask);
+            let v = k.xor(v, sign);
+            let v = k.isub(v, sign);
+            let f = k.s2f(v);
+            vals.push(f);
+        }
+    }
+    vals
+}
+
+/// Each i8 code is exactly representable in f16. Keep the f32 scale
+/// outside the two 16-wide cooperative products of this K=32 step.
+fn q8_codes_f16(k: &mut Kernel, w: crate::spv::Buf, wa: Word) -> Word {
+    let three = k.u(3);
+    let at = k.shl(wa, three);
+    let q = q8_codes(k, w, at, 8);
+    let packed = std::array::from_fn(|i| k.pack_half2(q[2 * i], q[2 * i + 1]));
+    k.uvec4(packed)
+}
+
 fn epilogue(k: &mut Kernel, y: crate::spv::Buf, at: Word, s: Word, y_f32: bool, epi: Epi) {
     match (y_f32, epi) {
         (true, Epi::None) => k.st(y, at, s),
@@ -261,6 +311,11 @@ pub fn linear(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, 
 /// `nn` of row m at `m·ld + y0 + nn`, a slice of a wider row). x stays bf16, the sums f32.
 #[allow(clippy::too_many_arguments)]
 pub fn linear_w(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, experts: Option<u32>, q4: Option<u32>, yw: Option<(u32, u32)>, sg: u32) -> Emitted {
+    linear_w_mixed(kdim, n, slot, w_f32, y_f32, epi, experts, q4, yw, sg, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linear_w_mixed(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, experts: Option<u32>, q4: Option<u32>, yw: Option<(u32, u32)>, sg: u32, g8: u32) -> Emitted {
     assert!(kdim.is_multiple_of(8), "linear: K = {kdim} is not a multiple of 8");
     assert!(q4.is_none() || (kdim.is_multiple_of(32) && !w_f32), "linear: Q4 needs K = {kdim} a multiple of 32 and 16-bit weights");
     let so = q4.map(|ne| q4_so_words(ne as usize * n as usize, kdim as usize));
@@ -331,7 +386,13 @@ pub fn linear_w(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi
                 }
             } else if let Some(so) = so {
                 let wa = k.iadd(wrow, j);
-                ws = q4_word8(k, w, so, wa);
+                ws = if g8 != 0 {
+                    let three = k.u(3);
+                    let at = k.shl(wa, three);
+                    q8_values(k, w, at, q4.unwrap() * n * kdim, g8, 8)
+                } else {
+                    q4_word8(k, w, so, wa)
+                };
             } else {
                 let wa = k.iadd(wrow, j);
                 let wv = k.ld(w, wa);
@@ -376,7 +437,7 @@ pub fn linear_w(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi
         if y_f32 { "_yf" } else { "" },
         if epi == Epi::Relu2 { "_relu2" } else { "" },
         experts.map_or(String::new(), |d| format!("_ex{d}")),
-        if q4.is_some() { "_q4" } else { "" },
+        if g8 != 0 { "_q8" } else if q4.is_some() { "_q4" } else { "" },
         yw.map_or(String::new(), |(ld, y0)| format!("_ld{ld}o{y0}"))
     );
     done(name, k, if experts.is_some() { 5 } else { 4 })
@@ -398,6 +459,11 @@ pub fn gemm(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, sg
 /// an output window (`yw`, as [`linear_w`]). x stays bf16, the sums f32, the same order.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_w(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, q4: bool, yw: Option<(u32, u32)>, sg: u32) -> Emitted {
+    gemm_w_mixed(kdim, n, slot, w_f32, y_f32, epi, q4, yw, sg, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_w_mixed(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, q4: bool, yw: Option<(u32, u32)>, sg: u32, g8: u32) -> Emitted {
     assert!(kdim.is_multiple_of(16), "gemm: K = {kdim} is not a multiple of 16");
     assert!(!q4 || (kdim.is_multiple_of(32) && !w_f32), "gemm: Q4 needs K = {kdim} a multiple of 32 and 16-bit weights");
     let so = q4.then(|| q4_so_words(n as usize, kdim as usize));
@@ -463,6 +529,10 @@ pub fn gemm_w(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, 
                     let o = k.u(i as u32);
                     let a = k.iadd(at, o);
                     let f = k.ld(w, a);
+                    k.set(v, f);
+                }
+            } else if g8 != 0 {
+                for (&v, f) in wv.iter().zip(q8_values(k, w, at, n * kdim, g8, 4)) {
                     k.set(v, f);
                 }
             } else if let Some(so) = so {
@@ -564,7 +634,7 @@ pub fn gemm_w(kdim: u32, n: u32, slot: u32, w_f32: bool, y_f32: bool, epi: Epi, 
         if w_f32 { "_wf" } else { "" },
         if y_f32 { "_yf" } else { "" },
         if epi == Epi::Relu2 { "_relu2" } else { "" },
-        if q4 { "_q4" } else { "" },
+        if g8 != 0 { "_q8" } else if q4 { "_q4" } else { "" },
         yw.map_or(String::new(), |(ld, y0)| format!("_ld{ld}o{y0}"))
     );
     done(name, k, 4)
@@ -4844,6 +4914,11 @@ fn split_hi_lo(k: &mut Kernel, f: &[Word]) -> (Word, Word) {
 /// [`linear_w`] with Q4 per pair.
 #[allow(clippy::too_many_arguments)]
 pub fn linear_ex_w(c: &OlalaConfig, kdim: u32, n: u32, tmax: u32, rt: u32, epi: Epi, xdiv: u32, q4: bool, sg: u32) -> Emitted {
+    linear_ex_w_mixed(c, kdim, n, tmax, rt, epi, xdiv, q4, sg, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn linear_ex_w_mixed(c: &OlalaConfig, kdim: u32, n: u32, tmax: u32, rt: u32, epi: Epi, xdiv: u32, q4: bool, sg: u32, g8: u32) -> Emitted {
     assert!(kdim.is_multiple_of(8), "linear_ex: K = {kdim} is not a multiple of 8");
     assert!(!q4 || kdim.is_multiple_of(32), "linear_ex: Q4 needs K = {kdim} a multiple of 32");
     let (ne, kk) = (c.moe.experts as u32, c.moe.top_k as u32);
@@ -4908,6 +4983,11 @@ pub fn linear_ex_w(c: &OlalaConfig, kdim: u32, n: u32, tmax: u32, rt: u32, epi: 
         k.for_(lane, k8, sgc, |k, j| {
             let wa = k.iadd(wrow, j);
             let ws = match so {
+                Some(_) if g8 != 0 => {
+                    let three = k.u(3);
+                    let at = k.shl(wa, three);
+                    q8_values(k, w, at, ne * n * kdim, g8, 8)
+                }
                 Some(so) => q4_word8(k, w, so, wa),
                 None => {
                     let wv = k.ld(w, wa);
@@ -4949,6 +5029,563 @@ pub fn linear_ex_w(c: &OlalaConfig, kdim: u32, n: u32, tmax: u32, rt: u32, epi: 
             });
         }
     });
-    let name = format!("ol_lin_ex_{kdim}x{n}_t{tmax}_r{rt}_x{xdiv}{}{}", if epi == Epi::Relu2 { "_relu2" } else { "" }, if q4 { "_q4" } else { "" });
+    let name = format!("ol_lin_ex_{kdim}x{n}_t{tmax}_r{rt}_x{xdiv}{}{}", if epi == Epi::Relu2 { "_relu2" } else { "" }, if g8 != 0 { "_q8" } else if q4 { "_q4" } else { "" });
     done(name, k, 5)
+}
+
+fn h16_step_scale(k: &mut Kernel, xv: Word) -> (Word, Word) {
+    let mut m = k.u(0);
+    for q in 0..4 {
+        let wd = k.comp(xv, q);
+        let m7 = k.u(0x7fff);
+        let lo = k.and(wd, m7);
+        let sixteen = k.u(16);
+        let hi = k.shr(wd, sixteen);
+        let hi = k.and(hi, m7);
+        for h in [lo, hi] {
+            let gt = k.ult(m, h);
+            m = k.select_u(gt, h, m);
+        }
+    }
+    let sixteen = k.u(16);
+    let mb = k.shl(m, sixteen);
+    let mf = k.bits_to_f(mb);
+    let gm = k.sg_fmax_clustered(mf, 4);
+    let gb = k.f_to_bits(gm);
+    let c23 = k.u(23);
+    let ex = k.shr(gb, c23);
+    let ff = k.u(0xff);
+    let ex = k.and(ex, ff);
+    let c15 = k.u(15);
+    let small = k.ult(ex, c15);
+    let ex = k.select_u(small, c15, ex);
+    let c268 = k.u(268);
+    let es = k.isub(c268, ex);
+    let c254 = k.u(254);
+    let ei = k.isub(c254, es);
+    let sb = k.shl(es, c23);
+    let ib = k.shl(ei, c23);
+    (k.bits_to_f(sb), k.bits_to_f(ib))
+}
+
+fn bf16x8_to_f16(k: &mut Kernel, v: Word, s: Option<Word>) -> Word {
+    let sixteen = k.u(16);
+    let mask = k.u(0xffff_0000);
+    let w: Vec<Word> = (0..4)
+        .map(|q| {
+            let wd = k.comp(v, q);
+            let lo = k.shl(wd, sixteen);
+            let hi = k.and(wd, mask);
+            let mut lo = k.bits_to_f(lo);
+            let mut hi = k.bits_to_f(hi);
+            if let Some(s) = s {
+                lo = k.fmul(lo, s);
+                hi = k.fmul(hi, s);
+            }
+            k.pack_half2(lo, hi)
+        })
+        .collect();
+    k.uvec4([w[0], w[1], w[2], w[3]])
+}
+
+fn q4_codes_f16(k: &mut Kernel, word: Word) -> Word {
+    let qb: Vec<Word> = (0..8u32)
+        .map(|cc| {
+            let sh = k.u(8 * (cc % 4) + 4 * (cc / 4));
+            let q = k.shr(word, sh);
+            let m = k.u(15);
+            let q = k.and(q, m);
+            let eight = k.u(8);
+            let q = k.xor(q, eight);
+            let q = k.isub(q, eight);
+            k.s2f(q)
+        })
+        .collect();
+    let cw: Vec<Word> = (0..4).map(|j| k.pack_half2(qb[2 * j], qb[2 * j + 1])).collect();
+    k.uvec4([cw[0], cw[1], cw[2], cw[3]])
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn gemm_cm_h_mixed(kdim: u32, n: u32, slot: u32, y_f32: bool, epi: Epi, q4: bool, yw: Option<(u32, u32)>, wn: u32, sg: u32, g8: u32) -> Emitted {
+    assert!(g8 == 0 || (q4 && matches!(g8, 32 | 64)));
+    use crate::spv::CoopElem;
+    assert!(kdim.is_multiple_of(32), "gemm_cm_h: K = {kdim} is not a multiple of 32");
+    let so = q4.then(|| q4_so_words(n as usize, kdim as usize));
+    let threads = 4 * sg;
+    assert!(sg.is_multiple_of(4) && (CM_BM * 4).is_multiple_of(threads), "gemm_cm_h: subgroup {sg}");
+    let bn = gemm_cm_bn(wn);
+    let mut k = Kernel::new(threads, sg);
+    let p = k.buffer(0, Elem::U32);
+    let x = k.buffer(1, Elem::UVec4);
+    let w = k.buffer(2, if q4 { Elem::U32 } else { Elem::UVec4 });
+    let y = k.buffer(3, if y_f32 { Elem::F32 } else { Elem::U16 });
+    let rs = 5u32;
+    let a_s = k.shared_vec4(CM_BM * rs);
+    let b_s = k.shared_vec4(bn * rs);
+    // the inverse power of two of each row for this step, replicated over 16 columns (row-major, stride 16)
+    let ivm_s = k.shared(CM_BM * 16, true);
+    // Q4: the block scale of each output, replicated over the 16 rows of an accumulator (row-major, stride bn)
+    let ds_s = q4.then(|| k.shared(16 * bn, true));
+    let cs = bn + 4;
+    let c_s = k.shared(CM_BM * cs, true);
+    let g = k.flat_group();
+    let nt = k.u(n.div_ceil(bn));
+    let mt = k.udiv(g, nt);
+    let ntile = k.umod(g, nt);
+    let sl = k.u(slot);
+    let rows = k.ld(p, sl);
+    let bmc = k.u(CM_BM);
+    let m0 = k.imul(mt, bmc);
+    let out = uge(&mut k, m0, rows);
+    k.return_if(out);
+    let bnc = k.u(bn);
+    let n0 = k.imul(ntile, bnc);
+    let lid = k.local_id();
+    let sgid = k.subgroup_id();
+    let one = k.u(1);
+    let two = k.u(2);
+    let zero = k.u(0);
+    let wm = k.shr(sgid, one);
+    let wnn = k.and(sgid, one);
+    let c32 = k.u(32);
+    let rbase = k.imul(wm, c32);
+    let c16wn = k.u(16 * wn);
+    let cbase = k.imul(wnn, c16wn);
+    let nc = k.u(n);
+    let k8 = k.u(kdim / 8);
+    let rsc = k.u(rs);
+    let ta = k.coopmat_type(CoopElem::F16, 16, 16, 0);
+    let tb = k.coopmat_type(CoopElem::F16, 16, 16, 1);
+    let tc = k.coopmat_type(CoopElem::F32, 16, 16, 2);
+    let z = k.coopmat_zero(tc);
+    let acc: Vec<Var> = (0..2 * wn).map(|_| k.var_of(tc, z)).collect();
+    let kc = k.u(kdim);
+    let step = k.u(32);
+    let zv = k.uvec4([zero; 4]);
+    k.for_(zero, kc, step, |k, k0| {
+        let cst = k.u(3);
+        let k08 = k.shr(k0, cst);
+        // x: 64 rows × 4 uvec4; the four lanes of a row (consecutive) share the largest |x| of its 32
+        for i in 0..(CM_BM * 4) / threads {
+            let e = k.u(i * threads);
+            let e = k.iadd(lid, e);
+            let r = k.shr(e, two);
+            let cst = k.u(3);
+            let c = k.and(e, cst);
+            let row = k.iadd(m0, r);
+            let inr = k.ult(row, rows);
+            let v = k.var_uvec4(zv);
+            k.if_(inr, |k| {
+                let at = k.imul(row, k8);
+                let at = k.iadd(at, k08);
+                let at = k.iadd(at, c);
+                let xv = k.ld(x, at);
+                k.set(v, xv);
+            });
+            let xv = k.get(v);
+            let (sf, ivf) = h16_step_scale(k, xv);
+            let hv = bf16x8_to_f16(k, xv, Some(sf));
+            let sa = k.imul(r, rsc);
+            let sa = k.iadd(sa, c);
+            k.sst(a_s, sa, hv);
+            let c16 = k.u(16);
+            let ia = k.imul(r, c16);
+            let c4 = k.u(4);
+            let cc = k.imul(c, c4);
+            let ia = k.iadd(ia, cc);
+            for q in 0..4u32 {
+                let o = k.u(q);
+                let o = k.iadd(ia, o);
+                k.sst(ivm_s, o, ivf);
+            }
+        }
+        // W: bn rows (outputs) × 4 uvec4
+        for i in 0..(bn * 4).div_ceil(threads) {
+            let e = k.u(i * threads);
+            let e = k.iadd(lid, e);
+            let lim = k.u(bn * 4);
+            let ok_e = k.ult(e, lim);
+            k.if_(ok_e, |k| {
+                let r = k.shr(e, two);
+                let cst = k.u(3);
+                let c = k.and(e, cst);
+                let col = k.iadd(n0, r);
+                let inn = k.ult(col, nc);
+                let v = k.var_uvec4(zv);
+                k.if_(inn, |k| {
+                    let at = k.imul(col, k8);
+                    let at = k.iadd(at, k08);
+                    let at = k.iadd(at, c);
+                    let hv = if g8 != 0 {
+                        q8_codes_f16(k, w, at)
+                    } else {
+                        let wv = k.ld(w, at);
+                        if q4 { q4_codes_f16(k, wv) } else { bf16x8_to_f16(k, wv, None) }
+                    };
+                    k.set(v, hv);
+                });
+                let sa = k.imul(r, rsc);
+                let sa = k.iadd(sa, c);
+                let vv = k.get(v);
+                k.sst(b_s, sa, vv);
+                if let (Some(ds), Some(so)) = (ds_s, so) {
+                    // the first word of the block writes its scale (0 past the outputs)
+                    let first = k.ieq(c, zero);
+                    k.if_(first, |k| {
+                        let fz = k.f(0.0);
+                        let dv = k.var_f32(fz);
+                        k.if_(inn, |k| {
+                            let at = k.imul(col, k8);
+                            let at = k.iadd(at, k08);
+                            let d = if g8 != 0 {
+                                let three = k.u(3);
+                                let first = k.shl(at, three);
+                                q8_scale(k, w, first, n * kdim, g8)
+                            } else {
+                                let two_ = k.u(2);
+                                let bi = k.shr(at, two_);
+                                q4_scale(k, w, so, bi)
+                            };
+                            k.set(dv, d);
+                        });
+                        let d = k.get(dv);
+                        for q in 0..16u32 {
+                            let o = k.u(q * bn);
+                            let o = k.iadd(o, r);
+                            k.sst(ds, o, d);
+                        }
+                    });
+                }
+            });
+        }
+        k.barrier();
+        let blk: Vec<Var> = (0..2 * wn).map(|_| k.var_of(tc, z)).collect();
+        for kk in 0..2u32 {
+            let ko = k.u(kk * 2);
+            let a: Vec<Word> = (0..2u32)
+                .map(|i| {
+                    let cst = k.u(16 * i);
+                    let r = k.iadd(rbase, cst);
+                    let at = k.imul(r, rsc);
+                    let at = k.iadd(at, ko);
+                    k.coop_load_shared(ta, a_s, at, false, rs)
+                })
+                .collect();
+            for j in 0..wn {
+                let cst = k.u(16 * j);
+                let r = k.iadd(cbase, cst);
+                let at = k.imul(r, rsc);
+                let at = k.iadd(at, ko);
+                let b = k.coop_load_shared(tb, b_s, at, true, rs);
+                for (i, &av) in a.iter().enumerate() {
+                    let v = blk[i * wn as usize + j as usize];
+                    let cv = k.get(v);
+                    let cv = k.coop_muladd(tc, av, b, cv);
+                    k.set(v, cv);
+                }
+            }
+        }
+        let ivs: Vec<Word> = (0..2u32)
+            .map(|i| {
+                let cst = k.u(16 * i);
+                let r = k.iadd(rbase, cst);
+                let c16 = k.u(16);
+                let at = k.imul(r, c16);
+                k.coop_load_shared(tc, ivm_s, at, false, 16)
+            })
+            .collect();
+        for j in 0..wn {
+            let dm = ds_s.map(|ds| {
+                let cst = k.u(16 * j);
+                let at = k.iadd(cbase, cst);
+                k.coop_load_shared(tc, ds, at, false, bn)
+            });
+            for (i, &iv) in ivs.iter().enumerate() {
+                let ix = i * wn as usize + j as usize;
+                let mut p = k.get(blk[ix]);
+                if let Some(dm) = dm {
+                    p = k.coop_mul(tc, p, dm);
+                }
+                p = k.coop_mul(tc, p, iv);
+                let av = k.get(acc[ix]);
+                let s = k.coop_add(tc, av, p);
+                k.set(acc[ix], s);
+            }
+        }
+        k.barrier();
+    });
+    let csc = k.u(cs);
+    for i in 0..2u32 {
+        for j in 0..wn {
+            let cst = k.u(16 * i);
+            let r = k.iadd(rbase, cst);
+            let cst = k.u(16 * j);
+            let c = k.iadd(cbase, cst);
+            let at = k.imul(r, csc);
+            let at = k.iadd(at, c);
+            let v = k.get(acc[(i * wn + j) as usize]);
+            k.coop_store_shared(c_s, at, v, cs);
+        }
+    }
+    k.barrier();
+    let total = k.u(CM_BM * bn);
+    let tc_ = k.u(threads);
+    k.for_(lid, total, tc_, |k, e| {
+        let r = k.udiv(e, bnc);
+        let c = k.umod(e, bnc);
+        let row = k.iadd(m0, r);
+        let col = k.iadd(n0, c);
+        let r_in = k.ult(row, rows);
+        let c_in = k.ult(col, nc);
+        let both = k.land(r_in, c_in);
+        k.if_(both, |k| {
+            let sa = k.imul(r, csc);
+            let sa = k.iadd(sa, c);
+            let s = k.sld(c_s, sa);
+            let at = match yw {
+                Some((ld, y0)) => {
+                    let ldc = k.u(ld);
+                    let at = k.imul(row, ldc);
+                    let y0c = k.u(y0);
+                    let at = k.iadd(at, y0c);
+                    k.iadd(at, col)
+                }
+                None => {
+                    let at = k.imul(row, nc);
+                    k.iadd(at, col)
+                }
+            };
+            epilogue(k, y, at, s, y_f32, epi);
+        });
+    });
+    let name = format!(
+        "ol_gemm_cmh{wn}_{kdim}x{n}_s{slot}{}{}{}{}",
+        if y_f32 { "_yf" } else { "" },
+        if epi == Epi::Relu2 { "_relu2" } else { "" },
+        if g8 != 0 { "_q8s" } else if q4 { "_q4s" } else { "" },
+        yw.map_or(String::new(), |(ld, y0)| format!("_ld{ld}o{y0}"))
+    );
+    done(name, k, 4)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ex_cm_h_mixed(c: &OlalaConfig, kdim: u32, n: u32, tmax: u32, epi: Epi, xdiv: u32, q4: bool, sg: u32, g8: u32) -> Emitted {
+    assert!(g8 == 0 || (q4 && matches!(g8, 32 | 64)));
+    use crate::spv::CoopElem;
+    assert!(kdim.is_multiple_of(32), "ex_cm_h: K = {kdim} is not a multiple of 32");
+    assert!(4 * sg >= 64 && sg.is_multiple_of(4), "ex_cm_h: subgroup {sg}");
+    let rt = EX_CM_RT;
+    let (ne, kk) = (c.moe.experts as u32, c.moe.top_k as u32);
+    let so = q4.then(|| q4_so_words(ne as usize * n as usize, kdim as usize));
+    let ord = 1 + 3 * ex_tiles_max(tmax * kk, ne, rt);
+    let threads = 4 * sg;
+    let bn = 64u32;
+    let mut k = Kernel::new(threads, sg);
+    let _p = k.buffer(0, Elem::U32);
+    let x = k.buffer(1, Elem::UVec4);
+    let w = k.buffer(2, if q4 { Elem::U32 } else { Elem::UVec4 });
+    let y = k.buffer(3, Elem::U16);
+    let tab = k.buffer(4, Elem::U32);
+    let rs = 5u32;
+    let a_s = k.shared_vec4(rt * rs);
+    let b_s = k.shared_vec4(bn * rs);
+    let ivm_s = k.shared(rt * 16, true);
+    let ds_s = q4.then(|| k.shared(16 * bn, true));
+    let cs = bn + 4;
+    let c_s = k.shared(rt * cs, true);
+    let pr_s = k.shared(rt, false);
+    let g = k.flat_group();
+    let nb = k.u(n.div_ceil(bn));
+    let mt = k.udiv(g, nb);
+    let blk = k.umod(g, nb);
+    let z = k.u(0);
+    let ntl = k.ld(tab, z);
+    let out = uge(&mut k, mt, ntl);
+    k.return_if(out);
+    let three = k.u(3);
+    let one = k.u(1);
+    let two = k.u(2);
+    let te = k.imul(mt, three);
+    let te = k.iadd(te, one);
+    let e = k.ld(tab, te);
+    let te1 = k.iadd(te, one);
+    let start = k.ld(tab, te1);
+    let te2 = k.iadd(te1, one);
+    let rows = k.ld(tab, te2);
+    let ordc = k.u(ord);
+    let obase = k.iadd(ordc, start);
+    let lid = k.local_id();
+    let sgid = k.subgroup_id();
+    let bnc = k.u(bn);
+    let n0 = k.imul(blk, bnc);
+    let nc = k.u(n);
+    let k8 = k.u(kdim / 8);
+    let rsc = k.u(rs);
+    // the tile's pairs
+    let rtc = k.u(rt);
+    let isp = k.ult(lid, rtc);
+    k.if_(isp, |k| {
+        let inr = k.ult(lid, rows);
+        let rcl = k.select_u(inr, lid, z);
+        let at = k.iadd(obase, rcl);
+        let pr = k.ld(tab, at);
+        k.sst(pr_s, lid, pr);
+    });
+    k.barrier();
+    let ta = k.coopmat_type(CoopElem::F16, 16, 16, 0);
+    let tb = k.coopmat_type(CoopElem::F16, 16, 16, 1);
+    let tc = k.coopmat_type(CoopElem::F32, 16, 16, 2);
+    let zc = k.coopmat_zero(tc);
+    let acc = k.var_of(tc, zc);
+    let kc = k.u(kdim);
+    let step = k.u(32);
+    let zv = k.uvec4([z; 4]);
+    let per = k.u(n);
+    let erow = k.imul(e, per);
+    let c16 = k.u(16);
+    let col0 = k.imul(sgid, c16);
+    k.for_(z, kc, step, |k, k0| {
+        let c3 = k.u(3);
+        let k08 = k.shr(k0, c3);
+        // x: the tile's rows × 4 uvec4 (lanes 0..64, four consecutive per row; the other lanes hold zeros), scaled
+        let lim = k.u(rt * 4);
+        let ok_e = k.ult(lid, lim);
+        let r = k.shr(lid, two);
+        let c = k.and(lid, c3);
+        let inr = k.ult(r, rows);
+        let inr = k.land(ok_e, inr);
+        let v = k.var_uvec4(zv);
+        k.if_(inr, |k| {
+            let pr = k.sld(pr_s, r);
+            let xd = k.u(xdiv);
+            let xr = k.udiv(pr, xd);
+            let at = k.imul(xr, k8);
+            let at = k.iadd(at, k08);
+            let at = k.iadd(at, c);
+            let xv = k.ld(x, at);
+            k.set(v, xv);
+        });
+        let xv = k.get(v);
+        let (sf, ivf) = h16_step_scale(k, xv);
+        let hv = bf16x8_to_f16(k, xv, Some(sf));
+        k.if_(ok_e, |k| {
+            let sa = k.imul(r, rsc);
+            let sa = k.iadd(sa, c);
+            k.sst(a_s, sa, hv);
+            let ia = k.imul(r, c16);
+            let c4 = k.u(4);
+            let cc = k.imul(c, c4);
+            let ia = k.iadd(ia, cc);
+            for q in 0..4u32 {
+                let o = k.u(q);
+                let o = k.iadd(ia, o);
+                k.sst(ivm_s, o, ivf);
+            }
+        });
+        for i in 0..(bn * 4).div_ceil(threads) {
+            let ei = k.u(i * threads);
+            let ei = k.iadd(lid, ei);
+            let lim = k.u(bn * 4);
+            let ok_e = k.ult(ei, lim);
+            k.if_(ok_e, |k| {
+                let r = k.shr(ei, two);
+                let c3 = k.u(3);
+                let c = k.and(ei, c3);
+                let col = k.iadd(n0, r);
+                let inn = k.ult(col, nc);
+                let v = k.var_uvec4(zv);
+                let wr = k.iadd(erow, col);
+                k.if_(inn, |k| {
+                    let at = k.imul(wr, k8);
+                    let at = k.iadd(at, k08);
+                    let at = k.iadd(at, c);
+                    let hv = if g8 != 0 {
+                        q8_codes_f16(k, w, at)
+                    } else {
+                        let wv = k.ld(w, at);
+                        if q4 { q4_codes_f16(k, wv) } else { bf16x8_to_f16(k, wv, None) }
+                    };
+                    k.set(v, hv);
+                });
+                let sa = k.imul(r, rsc);
+                let sa = k.iadd(sa, c);
+                let vv = k.get(v);
+                k.sst(b_s, sa, vv);
+                if let (Some(ds), Some(so)) = (ds_s, so) {
+                    let first = k.ieq(c, z);
+                    k.if_(first, |k| {
+                        let fz = k.f(0.0);
+                        let dv = k.var_f32(fz);
+                        k.if_(inn, |k| {
+                            let at = k.imul(wr, k8);
+                            let at = k.iadd(at, k08);
+                            let d = if g8 != 0 {
+                                let three = k.u(3);
+                                let first = k.shl(at, three);
+                                q8_scale(k, w, first, ne * n * kdim, g8)
+                            } else {
+                                let two_ = k.u(2);
+                                let bi = k.shr(at, two_);
+                                q4_scale(k, w, so, bi)
+                            };
+                            k.set(dv, d);
+                        });
+                        let d = k.get(dv);
+                        for q in 0..16u32 {
+                            let o = k.u(q * bn);
+                            let o = k.iadd(o, r);
+                            k.sst(ds, o, d);
+                        }
+                    });
+                }
+            });
+        }
+        k.barrier();
+        let blkv = k.var_of(tc, zc);
+        for kk2 in 0..2u32 {
+            let ko = k.u(kk2 * 2);
+            let a = k.coop_load_shared(ta, a_s, ko, false, rs);
+            let at = k.imul(col0, rsc);
+            let at = k.iadd(at, ko);
+            let b = k.coop_load_shared(tb, b_s, at, true, rs);
+            let cv = k.get(blkv);
+            let cv = k.coop_muladd(tc, a, b, cv);
+            k.set(blkv, cv);
+        }
+        let iv = k.coop_load_shared(tc, ivm_s, z, false, 16);
+        let mut p = k.get(blkv);
+        if let Some(ds) = ds_s {
+            let dm = k.coop_load_shared(tc, ds, col0, false, bn);
+            p = k.coop_mul(tc, p, dm);
+        }
+        p = k.coop_mul(tc, p, iv);
+        let av = k.get(acc);
+        let s = k.coop_add(tc, av, p);
+        k.set(acc, s);
+        k.barrier();
+    });
+    let v = k.get(acc);
+    k.coop_store_shared(c_s, col0, v, cs);
+    k.barrier();
+    let total = k.u(rt * bn);
+    let tcc = k.u(threads);
+    let csc = k.u(cs);
+    k.for_(lid, total, tcc, |k, ei| {
+        let r = k.udiv(ei, bnc);
+        let cc = k.umod(ei, bnc);
+        let col = k.iadd(n0, cc);
+        let r_in = k.ult(r, rows);
+        let c_in = k.ult(col, nc);
+        let both = k.land(r_in, c_in);
+        k.if_(both, |k| {
+            let sa = k.imul(r, csc);
+            let sa = k.iadd(sa, cc);
+            let s = k.sld(c_s, sa);
+            let pr = k.sld(pr_s, r);
+            let at = k.imul(pr, nc);
+            let at = k.iadd(at, col);
+            epilogue(k, y, at, s, false, epi);
+        });
+    });
+    done(format!("ol_ex_cmh_{kdim}x{n}_t{tmax}{}{}_x{xdiv}", if epi == Epi::Relu2 { "_relu2" } else { "" }, if g8 != 0 { "_q8s" } else if q4 { "_q4s" } else { "" }), k, 5)
 }

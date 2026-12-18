@@ -262,3 +262,52 @@ mod tests {
         }
     }
 }
+
+/// Signed Q8, as on Metal (absmax / 127, f32 scale per group). Vulkan puts
+/// all scales after the codes so rows and expert slices remain contiguous.
+pub(crate) fn quantize_olala_q8(raw: &[u8], group: usize) -> Vec<u8> {
+    assert!(matches!(group, 16 | 32 | 64) && raw.len().is_multiple_of(2 * group));
+    let n = raw.len() / 2;
+    let mut out = vec![0; n + n / group * 4];
+    let (codes, scales) = out.split_at_mut(n);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
+    let chunk = (n / group).div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for ((src, dst), ds) in raw.chunks(2 * group * chunk)
+            .zip(codes.chunks_mut(group * chunk)).zip(scales.chunks_mut(4 * chunk)) {
+            s.spawn(move || {
+                for ((b, q), d) in src.chunks_exact(2 * group)
+                    .zip(dst.chunks_exact_mut(group)).zip(ds.chunks_exact_mut(4)) {
+                    let mut a = [0.0f32; 64];
+                    let mut m = 0.0f32;
+                    for (x, p) in a.iter_mut().zip(b.chunks_exact(2)) {
+                        *x = crate::core::bf16::bf16_to_f32(u16::from_le_bytes([p[0], p[1]]));
+                        m = m.max(x.abs());
+                    }
+                    let scale = m / 127.0;
+                    let inv = if scale > 0.0 { scale.recip() } else { 0.0 };
+                    d.copy_from_slice(&scale.to_le_bytes());
+                    for (v, x) in q.iter_mut().zip(a) {
+                        *v = (x * inv).round().clamp(-127.0, 127.0) as i8 as u8;
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
+#[test]
+fn signed_q8_layout_and_scales() {
+    for g in [16, 32, 64] {
+        let w: Vec<f32> = (0..g * 3).map(|i| [0., 1., 1024.][i / g] * [-127., 127., -1., 0.][i % 4]).collect();
+        let raw: Vec<u8> = w.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let data = quantize_olala_q8(&raw, g);
+        assert_eq!(data.len(), w.len() + 12);
+        for (i, &v) in w.iter().enumerate() {
+            let at = w.len() + 4 * (i / g);
+            let d = f32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            assert_eq!(v, (data[i] as i8 as f32) * d);
+        }
+    }
+}

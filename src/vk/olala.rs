@@ -53,6 +53,12 @@ pub struct OlalaOptions {
     pub q4: bool,
     /// Candidates kept bf16 with `q4` (names of [`Q4_CANDIDATES`]; the binary puts [`Q4_PROTECT`] here unless `--q4-all`).
     pub keep16: Vec<String>,
+    /// Weight families stored in signed Q8, including during prefill.
+    pub q8: Vec<String>,
+    /// Weights per f32 scale.
+    pub q8_group: u32,
+    /// Optional read-only full Q4 cache for mixed runs.
+    pub q4_source: Option<PathBuf>,
     /// With `q4`: the Q4_0 bytes read from this file (`vk::q4cache`) when it holds them for this checkpoint and this set of
     /// matrices, else quantised at load and written there.
     pub q4_cache: Option<PathBuf>,
@@ -102,31 +108,51 @@ pub const Q4_PROTECT: [&str; 4] = ["mixer_proj", "fc_2", "output_experts", "up_p
 impl OlalaOptions {
     /// Whether the candidate `short` (`fc_2`) is held in Q4_0.
     pub fn is_q4(&self, short: &str) -> bool {
-        self.q4 && Q4_CANDIDATES.contains(&short) && !self.keep16.iter().any(|k| k == short)
+        self.q4 && !self.is_q8(short) && Q4_CANDIDATES.contains(&short) && !self.keep16.iter().any(|k| k == short)
+    }
+
+    pub fn is_q8(&self, short: &str) -> bool {
+        self.q8.iter().any(|k| k == short)
+    }
+
+    pub fn q8_sites(&self) -> Result<HashSet<&'static str>> {
+        if !matches!(self.q8_group, 16 | 32 | 64) {
+            return Err(HerbertError::Config("olala: --q8-group expects 16, 32 or 64".into()));
+        }
+        for name in &self.q8 {
+            if !Q4_CANDIDATES.contains(&name.as_str()) || self.keep16.contains(name) {
+                return Err(HerbertError::Config(format!("olala: unknown or conflicting Q8 family {name}")));
+            }
+        }
+        self.sites_by(|name| self.is_q8(name))
     }
 
     /// The projections (pipeline names) whose weights are Q4_0: `m_proj` (in_proj + in_proj_dyn), `v_proj` (its four
     /// candidates c_q, W_B_k, W_B_v, gate_proj; the rest of the V projection stays bf16, `v_proj16`), `m_out`/`v_out`
     /// (mixer_proj), `down`, `up`, `fc1`, `fc2`, `ex_in` (experts), `ex_out` (output_experts), `head` (lm_head).
     pub fn q4_sites(&self) -> Result<HashSet<&'static str>> {
+        self.sites_by(|name| self.is_q4(name))
+    }
+
+    fn sites_by(&self, quantized: impl Fn(&str) -> bool) -> Result<HashSet<&'static str>> {
         let mut v = HashSet::new();
         let one = |a: &str, b: &str| -> Result<bool> {
-            if self.is_q4(a) != self.is_q4(b) {
+            if quantized(a) != quantized(b) {
                 return Err(HerbertError::Config(format!("olala: {a} and {b} share one matrix here: quantise both or neither")));
             }
-            Ok(self.is_q4(a))
+            Ok(quantized(a))
         };
         if one("in_proj", "in_proj_dyn")? {
             v.insert("m_proj");
         }
-        if one("c_q", "W_B_k")? && one("W_B_k", "W_B_v")? && one("W_B_v", "gate_proj")? {
+        if one("c_q", "W_B_k")? & one("W_B_k", "W_B_v")? & one("W_B_v", "gate_proj")? {
             v.insert("v_proj");
         }
-        if self.is_q4("mixer_proj") {
+        if quantized("mixer_proj") {
             v.extend(["m_out", "v_out"]);
         }
         for (site, t) in [("down", "down_proj"), ("up", "up_proj"), ("fc1", "fc_1"), ("fc2", "fc_2"), ("ex_in", "experts"), ("ex_out", "output_experts"), ("head", "lm_head")] {
-            if self.is_q4(t) {
+            if quantized(t) {
                 v.insert(site);
             }
         }
@@ -147,6 +173,9 @@ impl Default for OlalaOptions {
             q4: false,
             keep16: Vec::new(),
             q4_cache: None,
+            q8: Vec::new(),
+            q8_group: 64,
+            q4_source: None,
             gemm_cm: std::env::var("HERBERT_VK_OLALA_GEMM_CM").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
             ex_cm: std::env::var("HERBERT_VK_OLALA_EX_CM").map_or(true, |v| v != "0"),
             attn_tq: std::env::var("HERBERT_VK_OLALA_ATTN_TQ").ok().and_then(|v| v.parse().ok()).unwrap_or(2),
@@ -248,6 +277,17 @@ fn sites(c: &OlalaConfig) -> Vec<(&'static str, usize, usize, u32, bool, bool, E
 /// `q4`: the projections with Q4_0 weights ([`OlalaOptions::q4_sites`]); empty, the bf16 engine's modules unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn kernels(c: &OlalaConfig, cap: u32, tmax: u32, rt: u32, ex_gemm: bool, sg: u32, q4: &HashSet<&'static str>, cm: u32, seg: u32, excm: bool, at: AttnPlan, gram4: bool, soft: bool) -> Vec<(String, Emitted)> {
+    kernels_mixed(c, cap, tmax, rt, ex_gemm, sg, q4, cm, seg, excm, at, gram4, soft, &HashSet::new(), 64, false)
+}
+
+pub(super) fn cm16_h16_for(gpu: &Gpu) -> bool {
+    gpu.float16 && gpu.coopmat_half_tiles.contains(&(16, 16, 16)) && [16, 32, 64].contains(&gpu.subgroup)
+}
+
+// q4 is the union of packed sites. The precision is fixed when generating SPIR-V.
+#[allow(clippy::too_many_arguments)]
+fn kernels_mixed(c: &OlalaConfig, cap: u32, tmax: u32, rt: u32, ex_gemm: bool, sg: u32, q4: &HashSet<&'static str>, cm: u32, seg: u32, excm: bool, at: AttnPlan, gram4: bool, soft: bool, q8: &HashSet<&'static str>, q8_group: u32, cmh: bool) -> Vec<(String, Emitted)> {
+    let g8 = |site: &str| if q8.contains(site) { q8_group } else { 0 };
     let (d, e) = (c.hidden_size as u32, c.moe);
     assert!(!(ex_gemm && (q4.contains("ex_in") || q4.contains("ex_out"))), "olala: gemm_ex has no Q4 form (HERBERT_VK_OLALA_EX_GEMM=1 with Q4 experts)");
     let mut v: Vec<(String, Emitted)> = Vec::new();
@@ -256,42 +296,42 @@ pub fn kernels(c: &OlalaConfig, cap: u32, tmax: u32, rt: u32, ex_gemm: bool, sg:
             // Two matrices into the same row: the candidates (Q4) at columns [0, ak), the rest (bf16) at [ak, width).
             let (nq, wd) = (ok::v_layout(c).ak as u32, n as u32);
             let (k32, ld) = (kk as u32, Some((wd, 0)));
-            v.push(("v_proj_lin".into(), ok::linear_w(k32, nq, slot, false, false, epi, None, Some(1), ld, sg)));
-            v.push(("v_proj_gemm".into(), if cm > 0 { ok::gemm_cm(k32, nq, slot, false, epi, true, ld, cm, sg) } else { ok::gemm_w(k32, nq, slot, false, false, epi, true, ld, sg) }));
+            v.push(("v_proj_lin".into(), ok::linear_w_mixed(k32, nq, slot, false, false, epi, None, Some(1), ld, sg, g8("v_proj"))));
+            v.push(("v_proj_gemm".into(), if cm > 0 { if cmh { ok::gemm_cm_h_mixed(k32, nq, slot, false, epi, true, ld, cm, sg, g8("v_proj")) } else { ok::gemm_cm(k32, nq, slot, false, epi, true, ld, cm, sg) } } else { ok::gemm_w_mixed(k32, nq, slot, false, false, epi, true, ld, sg, g8("v_proj")) }));
             let ld = Some((wd, nq));
-            v.push(("v_proj16_lin".into(), ok::linear_w(k32, wd - nq, slot, false, false, epi, None, None, ld, sg)));
-            v.push(("v_proj16_gemm".into(), if cm > 0 { ok::gemm_cm(k32, wd - nq, slot, false, epi, false, ld, cm, sg) } else { ok::gemm_w(k32, wd - nq, slot, false, false, epi, false, ld, sg) }));
+            v.push(("v_proj16_lin".into(), ok::linear_w_mixed(k32, wd - nq, slot, false, false, epi, None, None, ld, sg, 0)));
+            v.push(("v_proj16_gemm".into(), if cm > 0 { if cmh { ok::gemm_cm_h_mixed(k32, wd - nq, slot, false, epi, false, ld, cm, sg, 0) } else { ok::gemm_cm(k32, wd - nq, slot, false, epi, false, ld, cm, sg) } } else { ok::gemm_w_mixed(k32, wd - nq, slot, false, false, epi, false, ld, sg, 0) }));
             continue;
         }
         let q = q4.contains(name);
-        v.push((format!("{name}_lin"), ok::linear_w(kk as u32, n as u32, slot, wf, yf, epi, None, q.then_some(1), None, sg)));
+        v.push((format!("{name}_lin"), ok::linear_w_mixed(kk as u32, n as u32, slot, wf, yf, epi, None, q.then_some(1), None, sg, g8(name))));
         if cm > 0 && !wf {
-            v.push((format!("{name}_gemm"), ok::gemm_cm(kk as u32, n as u32, slot, yf, epi, q, None, cm, sg)));
+            v.push((format!("{name}_gemm"), if cmh { ok::gemm_cm_h_mixed(kk as u32, n as u32, slot, yf, epi, q, None, cm, sg, g8(name)) } else { ok::gemm_cm(kk as u32, n as u32, slot, yf, epi, q, None, cm, sg) }));
         } else {
-            v.push((format!("{name}_gemm"), ok::gemm_w(kk as u32, n as u32, slot, wf, yf, epi, q, None, sg)));
+            v.push((format!("{name}_gemm"), ok::gemm_w_mixed(kk as u32, n as u32, slot, wf, yf, epi, q, None, sg, g8(name))));
         }
     }
     let a = c.attn;
     let (qi, qo) = (q4.contains("ex_in"), q4.contains("ex_out"));
     let ne = e.experts as u32;
-    v.push(("ex_in".into(), ok::linear_w(e.latent as u32, e.inter as u32, 2, false, false, Epi::Relu2, Some(e.top_k as u32), qi.then_some(ne), None, sg)));
-    v.push(("ex_out".into(), ok::linear_w(e.inter as u32, e.latent as u32, 2, false, false, Epi::None, Some(1), qo.then_some(ne), None, sg)));
+    v.push(("ex_in".into(), ok::linear_w_mixed(e.latent as u32, e.inter as u32, 2, false, false, Epi::Relu2, Some(e.top_k as u32), qi.then_some(ne), None, sg, g8("ex_in"))));
+    v.push(("ex_out".into(), ok::linear_w_mixed(e.inter as u32, e.latent as u32, 2, false, false, Epi::None, Some(1), qo.then_some(ne), None, sg, g8("ex_out"))));
     v.push(("moe_sort".into(), ok::moe_sort(c, tmax, rt, sg)));
     if excm {
         // HERBERT_VK_OLALA_SORT_Q: unset or 1, ok::moe_sort_q (several invocations per expert, the same table); 0: ok::moe_sort.
         let sq = std::env::var("HERBERT_VK_OLALA_SORT_Q").map_or(true, |v| v != "0");
         v.push(("moe_sort16".into(), if sq { ok::moe_sort_q(c, tmax, ok::EX_CM_RT, sg) } else { ok::moe_sort(c, tmax, ok::EX_CM_RT, sg) }));
-        v.push(("ex_in_c".into(), ok::ex_cm(c, e.latent as u32, e.inter as u32, tmax, Epi::Relu2, e.top_k as u32, qi, sg)));
-        v.push(("ex_out_c".into(), ok::ex_cm(c, e.inter as u32, e.latent as u32, tmax, Epi::None, 1, qo, sg)));
+        v.push(("ex_in_c".into(), if cmh { ok::ex_cm_h_mixed(c, e.latent as u32, e.inter as u32, tmax, Epi::Relu2, e.top_k as u32, qi, sg, g8("ex_in")) } else { ok::ex_cm(c, e.latent as u32, e.inter as u32, tmax, Epi::Relu2, e.top_k as u32, qi, sg) }));
+        v.push(("ex_out_c".into(), if cmh { ok::ex_cm_h_mixed(c, e.inter as u32, e.latent as u32, tmax, Epi::None, 1, qo, sg, g8("ex_out")) } else { ok::ex_cm(c, e.inter as u32, e.latent as u32, tmax, Epi::None, 1, qo, sg) }));
     }
     if ex_gemm {
         v.push(("ex_in_g".into(), ok::gemm_ex(c, e.latent as u32, e.inter as u32, tmax, rt, Epi::Relu2, e.top_k as u32, sg)));
         v.push(("ex_out_g".into(), ok::gemm_ex(c, e.inter as u32, e.latent as u32, tmax, rt, Epi::None, 1, sg)));
     } else {
-        v.push(("ex_in_g".into(), ok::linear_ex_w(c, e.latent as u32, e.inter as u32, tmax, rt, Epi::Relu2, e.top_k as u32, qi, sg)));
-        v.push(("ex_out_g".into(), ok::linear_ex_w(c, e.inter as u32, e.latent as u32, tmax, rt, Epi::None, 1, qo, sg)));
+        v.push(("ex_in_g".into(), ok::linear_ex_w_mixed(c, e.latent as u32, e.inter as u32, tmax, rt, Epi::Relu2, e.top_k as u32, qi, sg, g8("ex_in"))));
+        v.push(("ex_out_g".into(), ok::linear_ex_w_mixed(c, e.inter as u32, e.latent as u32, tmax, rt, Epi::None, 1, qo, sg, g8("ex_out"))));
     }
-    v.push(("head".into(), ok::linear_w(d, c.vocab_size as u32, 3, false, true, Epi::None, None, q4.contains("head").then_some(1), None, sg)));
+    v.push(("head".into(), ok::linear_w_mixed(d, c.vocab_size as u32, 3, false, true, Epi::None, None, q4.contains("head").then_some(1), None, sg, g8("head"))));
     v.push(("embed".into(), ok::embed(d, sg)));
     v.push(("geo".into(), ok::geodesic(d, sg, soft)));
     v.push(("add".into(), ok::add(d, sg)));
@@ -557,16 +597,22 @@ impl OlalaEngine {
             return Err(HerbertError::Backend(format!("olala: m3_chunk needs {msh} bytes of workgroup memory, the device has {}", lim.max_compute_shared_memory_size)));
         }
         eprintln!("[olala] experts in prefill: {}", if opts.ex_grouped { format!("grouped by expert, tiles of {} pairs (moe_sort + {})", opts.ex_rows, if opts.ex_gemm { "gemm_ex" } else { "linear_ex" }) } else { "linear per (pair, output) (HERBERT_VK_OLALA_EX_LIN=1)".into() });
-        let q4s = opts.q4_sites()?;
+        let q8s = opts.q8_sites()?;
+        let mut q4s = opts.q4_sites()?;
+        q4s.extend(q8s.iter().copied());
+        let cmh = !q8s.is_empty() && std::env::var("HERBERT_VK_OLALA_Q8_CM").as_deref() == Ok("1");
+        if cmh && (opts.q8_group < 32 || !cm16_h16_for(&gpu)) {
+            return Err(HerbertError::Config("Q8_CM requires group 32 or 64 and f16 16x16x16 cooperative matrices".into()));
+        }
         if opts.ex_gemm && (q4s.contains("ex_in") || q4s.contains("ex_out")) {
             return Err(HerbertError::Config("olala: HERBERT_VK_OLALA_EX_GEMM=1 (gemm_ex) has no Q4 form; Q4 experts go through linear_ex".into()));
         }
-        let cm = if gpu.coopmat_bf16_tiles.contains(&(16, 16, 16)) { opts.gemm_cm } else { 0 };
-        let excm = opts.ex_cm && opts.ex_grouped && !opts.ex_gemm && gpu.coopmat_bf16_tiles.contains(&(16, 16, 16));
-        eprintln!("[olala] grouped experts of a block: {}", if excm { "bf16 cooperative matrices (ex_cm, tiles of 16 pairs; HERBERT_VK_OLALA_EX_CM=0: linear_ex)" } else { "linear_ex / gemm_ex" });
+        let cm = if cmh { 1 } else if q8s.is_empty() && gpu.coopmat_bf16_tiles.contains(&(16, 16, 16)) { opts.gemm_cm } else { 0 };
+        let excm = opts.ex_cm && opts.ex_grouped && !opts.ex_gemm && (cmh || q8s.is_empty() && gpu.coopmat_bf16_tiles.contains(&(16, 16, 16)));
+        eprintln!("[olala] grouped experts of a block: {}", if excm && cmh { "scaled f16 cooperative matrices" } else if excm { "bf16 cooperative matrices (ex_cm, tiles of 16 pairs; HERBERT_VK_OLALA_EX_CM=0: linear_ex)" } else { "linear_ex / gemm_ex" });
         eprintln!(
             "[olala] dense projections of a block: {}",
-            if cm > 0 { format!("bf16 cooperative matrices 16x16x16, tiles of 64 x {} (gemm_cm; HERBERT_VK_OLALA_GEMM_CM=0: SIMT gemm_w)", ok::gemm_cm_bn(cm)) } else { "SIMT gemm_w, tiles of 64 x 64".into() }
+            if cmh { "scaled f16 cooperative matrices".into() } else if cm > 0 { format!("bf16 cooperative matrices 16x16x16, tiles of 64 x {} (gemm_cm; HERBERT_VK_OLALA_GEMM_CM=0: SIMT gemm_w)", ok::gemm_cm_bn(cm)) } else { "SIMT gemm_w, tiles of 64 x 64".into() }
         );
         let smax = lim.max_compute_shared_memory_size as u64;
         let v4 = if std::env::var("HERBERT_VK_OLALA_FA_V4").map(|v| v == "0").unwrap_or(false) { ok::FaQ::Scalar } else { ok::FaQ::V4 };
@@ -609,7 +655,7 @@ impl OlalaEngine {
         if atq.dec_kt > 0 {
             eprintln!("[olala] attention of one row from {} positions: split-K, {} keys per split (tpa_dec + tpa_dec_c; HERBERT_VK_OLALA_DEC_KT, HERBERT_VK_OLALA_DEC_MIN)", opts.dec_min, atq.dec_kt);
         }
-        let emitted = kernels(&cfg, opts.capacity as u32, opts.block.max(1) as u32, opts.ex_rows, opts.ex_gemm, sg, &q4s, cm, seg, excm, atq, gram4, soft);
+        let emitted = kernels_mixed(&cfg, opts.capacity as u32, opts.block.max(1) as u32, opts.ex_rows, opts.ex_gemm, sg, &q4s, cm, seg, excm, atq, gram4, soft, &q8s, opts.q8_group, cmh);
         eprintln!("[olala] M recurrence: {}", if opts.m3_chunked { "chunked (m3_gram + m3_chunk) for blocks > 1 row" } else { "m3_rec, row by row (HERBERT_VK_OLALA_M3_REC=1)" });
         eprintln!("[olala] M recurrence segments: {} ({seg_from})", if seg > 0 { format!("{seg} rows (m3_ph1 + m3_segc + m3_ph3)") } else { "none, m3_chunk alone".into() });
         eprintln!("[olala] M recurrence Gram matrices: {} ({gram_from})", if gram4 { "m3_gram4, q and k as uvec4" } else { "m3_gram" });
@@ -657,10 +703,14 @@ impl OlalaEngine {
             let s = n.strip_suffix(".weight").unwrap_or(n);
             s.rsplit('.').next().unwrap_or(s).to_string()
         };
-        let mut q4names: Vec<String> = held.iter().map(|(n, _, _)| n.clone()).filter(|n| opts.is_q4(&short(n))).collect();
+        if opts.q4_source.is_some() && opts.q4_cache.is_some() {
+            return Err(HerbertError::Config("choose --q4-source or --q4-cache".into()));
+        }
+        let source = opts.q4_source.is_some();
+        let mut q4names: Vec<String> = held.iter().map(|(n, _, _)| n.clone()).filter(|n| if source { Q4_CANDIDATES.contains(&short(n).as_str()) } else { opts.is_q4(&short(n)) }).collect();
         q4names.sort();
         let (mut q4cache, mut q4writer, mut q4fp) = (None, None, String::new());
-        if let (true, Some(path)) = (opts.q4, &opts.q4_cache) {
+        if let (true, Some(path)) = (!q4names.is_empty(), opts.q4_source.as_ref().or(opts.q4_cache.as_ref())) {
             let raws: Vec<std::borrow::Cow<'_, [u8]>> = q4names.iter().map(|n| bytes(n)).collect::<Result<_>>()?;
             let mats: Vec<(String, Vec<(String, &[u8])>, usize, usize)> = q4names.iter().zip(&raws).map(|(n, r)| (n.clone(), vec![(n.clone(), &r[..])], 0, 0)).collect();
             q4fp = super::q4cache::fingerprint(&mats);
@@ -669,6 +719,7 @@ impl OlalaEngine {
                     eprintln!("[olala] Q4 cache {}: {} matrices", path.display(), c.len());
                     q4cache = Some(c);
                 }
+                Err(why) if source => return Err(HerbertError::ModelLoad(format!("--q4-source: {why}"))),
                 Err(why) => {
                     eprintln!("[olala] Q4 cache {}: {why}; quantising at load, then writing it", path.display());
                     q4writer = Some(super::q4cache::Writer::create(path)?);
@@ -679,10 +730,28 @@ impl OlalaEngine {
         // (matrices, read from the cache, Σw², Σ(w − Q(w))², seconds quantising)
         let q4stats = std::cell::RefCell::new((0usize, 0usize, 0f64, 0f64, 0f64));
         let q4fams = std::cell::RefCell::new(std::collections::BTreeMap::<String, (f64, f64)>::new());
+        let q8bytes = std::cell::Cell::new(0usize);
+        let q4bytes = std::cell::Cell::new(0usize);
         let qbuf = |arena: &mut Arena, names: &[&str]| -> Result<Buffer> {
             let key = names.join("+");
             let k = *st.tensor(names[0]).map_err(|e| HerbertError::ModelLoad(format!("{}: {e}", names[0])))?.shape().last().unwrap_or(&0);
             let parts: Vec<std::borrow::Cow<'_, [u8]>> = names.iter().map(|n| bytes(n)).collect::<Result<_>>()?;
+            if opts.is_q8(&short(names[0])) {
+                let group = opts.q8_group as usize;
+                if !k.is_multiple_of(group) || names.iter().any(|n| f32_names.contains(*n) || !opts.is_q8(&short(n))) {
+                    return Err(HerbertError::ModelLoad(format!("olala: invalid Q8 matrix {key}, k={k}")));
+                }
+                let raw: std::borrow::Cow<'_, [u8]> = if parts.len() == 1 {
+                    std::borrow::Cow::Borrowed(&parts[0])
+                } else {
+                    std::borrow::Cow::Owned(parts.concat())
+                };
+                let data = super::quant::quantize_olala_q8(&raw, group);
+                q8bytes.set(q8bytes.get() + data.len());
+                let b = arena.alloc(&gpu, r16b(data.len()), Place::DeviceOnly)?;
+                arena.upload(&gpu, b, 0, &data)?;
+                return Ok(b);
+            }
             for n in names {
                 if f32_names.contains(*n) || !opts.is_q4(&short(n)) {
                     return Err(HerbertError::ModelLoad(format!("olala: {n} is no bf16 Q4 candidate")));
@@ -696,6 +765,7 @@ impl OlalaEngine {
                     stt.1 += 1;
                     (std::borrow::Cow::Borrowed(b), so, w, e)
                 }
+                None if source => return Err(HerbertError::ModelLoad(format!("--q4-source missing matrix {key}"))),
                 None => {
                     let t = std::time::Instant::now();
                     let raw: Vec<u8> = parts.iter().flat_map(|p| p.iter().copied()).collect();
@@ -707,6 +777,7 @@ impl OlalaEngine {
                     (std::borrow::Cow::Owned(b), so, w, e)
                 }
             };
+            q4bytes.set(q4bytes.get() + data.len());
             assert_eq!(so, ok::q4_so_words(rows, k) as u64 * 4, "olala: {key}: scales at {so}");
             stt.0 += 1;
             stt.2 += ssw;
@@ -803,9 +874,10 @@ impl OlalaEngine {
         }
         let embedding = buf(&mut arena, &["model.embedding.weight"])?;
         let lm_head = wbuf(&mut arena, &["lm_head.weight"], q4s.contains("head"))?;
-        if opts.q4 {
+        eprintln!("[olala] packed bytes Q4={} Q8={} group={} families={:?}", q4bytes.get(), q8bytes.get(), opts.q8_group, opts.q8);
+        if q4bytes.get() > 0 {
             let (nm, from_cache, ssw, sse, secs) = *q4stats.borrow();
-            let kept: Vec<&str> = Q4_CANDIDATES.iter().copied().filter(|c| !opts.is_q4(c)).collect();
+            let kept: Vec<&str> = Q4_CANDIDATES.iter().copied().filter(|c| !opts.is_q4(c) && !opts.is_q8(c)).collect();
             eprintln!(
                 "[olala] Q4_0: {nm} matrices ({from_cache} from the cache, {} quantised in {secs:.1} s), ‖W − Q(W)‖/‖W‖ {:.4}; kept bf16 among the candidates: {}",
                 nm - from_cache,
