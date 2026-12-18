@@ -35,6 +35,7 @@ mod glsl {
     pub const FABS: u32 = 4;
     pub const SIN: u32 = 13;
     pub const COS: u32 = 14;
+    pub const TANH: u32 = 21;
     pub const LOG: u32 = 28;
     pub const FMAX: u32 = 40;
     pub const FMIN: u32 = 37;
@@ -469,6 +470,14 @@ impl Kernel {
         p
     }
 
+    /// Opt in to the Vulkan memory model for a cooperative shader. Requires
+    /// `vulkanMemoryModel` on the device. Existing emitters retain GLSL450.
+    pub fn vulkan_memory_model(&mut self) {
+        self.b.capability(spirv::Capability::VulkanMemoryModel);
+        self.b.extension("SPV_KHR_vulkan_memory_model");
+        self.b.memory_model(spirv::AddressingModel::Logical, spirv::MemoryModel::Vulkan);
+    }
+
     /// A `u32` constant.
     pub fn u(&mut self, v: u32) -> Word {
         if let Some(&c) = self.u32_consts.get(&v) {
@@ -576,6 +585,11 @@ impl Kernel {
 
     pub fn coherent(&mut self, buf: Buf) {
         self.b.decorate(buf.var, spirv::Decoration::Coherent, []);
+    }
+
+    /// Mark a read-only view that may alias another read-only view.
+    pub fn nonwritable(&mut self, buf: Buf) {
+        self.b.decorate(buf.var, spirv::Decoration::NonWritable, []);
     }
 
     /// Decorate a buffer `NonWritable` and `Restrict`: read only, aliased by no
@@ -1294,6 +1308,12 @@ impl Kernel {
         let m = self.u(0x8 | 0x100);
         self.b.control_barrier(s, s, m).unwrap();
     }
+    /// Synchronize a workgroup tile held entirely in workgroup memory.
+    pub fn shared_barrier(&mut self) {
+        let scope = self.u(SCOPE_WORKGROUP);
+        let semantics = self.u(0x108); // AcquireRelease | WorkgroupMemory
+        self.b.control_barrier(scope, scope, semantics).unwrap();
+    }
 
     /// `OpControlBarrier(Subgroup, Subgroup, AcquireRelease | Uniform | Workgroup)`:
     /// the subgroup meets, and its writes to workgroup memory before it are
@@ -1339,6 +1359,11 @@ impl Kernel {
     pub fn sg_fmax(&mut self, v: Word) -> Word {
         let s = self.u(SCOPE_SUBGROUP);
         self.b.group_non_uniform_f_max(self.t.f32, None, s, spirv::GroupOperation::Reduce, v, None).unwrap()
+    }
+    pub fn sg_sum_u32(&mut self, v: Word, exclusive: bool) -> Word {
+        let s = self.u(SCOPE_SUBGROUP);
+        let op = if exclusive { spirv::GroupOperation::ExclusiveScan } else { spirv::GroupOperation::Reduce };
+        self.b.group_non_uniform_i_add(self.t.u32, None, s, op, v, None).unwrap()
     }
     pub fn sg_umin(&mut self, v: Word) -> Word {
         let s = self.u(SCOPE_SUBGROUP);
@@ -1521,6 +1546,9 @@ impl Kernel {
     }
     pub fn sin(&mut self, a: Word) -> Word {
         self.glsl1(glsl::SIN, a)
+    }
+    pub fn tanh(&mut self, a: Word) -> Word {
+        self.glsl1(glsl::TANH, a)
     }
     pub fn cos(&mut self, a: Word) -> Word {
         self.glsl1(glsl::COS, a)
@@ -1937,6 +1965,224 @@ impl Kernel {
 /// the f32 computation before it and the results change (the GeLU of the fused matvec: 3 % of its roundings). Off by
 /// default; `--tune f16.pack=1`, before any kernel is emitted.
 pub static F16_HW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An image or a texel buffer of the kernel (`UniformConstant`), read by [`Kernel::fetch`] (`OpImageFetch`), or a combined
+/// image sampler read by [`Kernel::sample_lod0`] and [`Kernel::gather`].
+#[derive(Clone, Copy)]
+pub struct Img {
+    var: Word,
+    /// The type loaded from `var` (the image, or the sampled image).
+    ty: Word,
+    /// The image type (for `OpImage` on a sampled image).
+    image_ty: Word,
+    /// `vec4` of the sampled type: what a fetch returns.
+    vec: Word,
+    buffer: bool,
+    sampled: bool,
+}
+
+/// The sampled type of an [`Img`]: `F32` for a normalised format (UNORM: `R4G4B4A4_UNORM_PACK16`…), `U32` for an integer one
+/// (`R8G8B8A8_UINT`, `R32G32B32A32_UINT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImgElem {
+    F32,
+    U32,
+}
+
+// ── integer dot products, images, vec4 (additive: none of the engine's kernels calls them) ──
+// Capabilities and extensions are declared on first use, so the modules that do not use them are unchanged word for word.
+impl Kernel {
+    fn need_cap(&mut self, c: spirv::Capability) {
+        let have = self.b.module_ref().capabilities.iter().any(|i| matches!(i.operands.first(), Some(Operand::Capability(x)) if *x == c));
+        if !have {
+            self.b.capability(c);
+        }
+    }
+
+    fn need_ext(&mut self, name: &str) {
+        let have = self.b.module_ref().extensions.iter().any(|i| matches!(i.operands.first(), Some(Operand::LiteralString(x)) if x == name));
+        if !have {
+            self.b.extension(name);
+        }
+    }
+
+    fn int_dot(&mut self) -> Word {
+        self.need_cap(spirv::Capability::DotProduct);
+        self.need_cap(spirv::Capability::DotProductInput4x8BitPacked);
+        self.need_ext("SPV_KHR_integer_dot_product");
+        self.b.type_int(32, 1)
+    }
+
+    /// `OpSDot` of two `u32` read as 4 × 8 signed bits (`PackedVectorFormat4x8Bit`): Σ a_i·b_i, as `u32` (two's complement).
+    /// The device must enable `shaderIntegerDotProduct` ([`crate::vk::context::Gpu::int_dot`]).
+    pub fn sdot4x8(&mut self, a: Word, b: Word) -> Word {
+        let i = self.int_dot();
+        let r = self.b.s_dot(i, None, a, b, Some(spirv::PackedVectorFormat::PackedVectorFormat4x8Bit)).unwrap();
+        self.b.bitcast(self.t.u32, None, r).unwrap()
+    }
+
+    /// `OpSUDot`: `a` 4 × 8 signed bits, `b` 4 × 8 unsigned bits.
+    pub fn sudot4x8(&mut self, a: Word, b: Word) -> Word {
+        let i = self.int_dot();
+        let r = self.b.su_dot(i, None, a, b, Some(spirv::PackedVectorFormat::PackedVectorFormat4x8Bit)).unwrap();
+        self.b.bitcast(self.t.u32, None, r).unwrap()
+    }
+
+    /// `OpUDot`: both 4 × 8 unsigned bits, `u32` result.
+    pub fn udot4x8(&mut self, a: Word, b: Word) -> Word {
+        let _ = self.int_dot();
+        self.b.u_dot(self.t.u32, None, a, b, Some(spirv::PackedVectorFormat::PackedVectorFormat4x8Bit)).unwrap()
+    }
+
+    /// `OpSDotAccSat`: `acc + Σ a_i·b_i` (4 × 8 signed bits), saturated in i32, as `u32`.
+    pub fn sdot4x8_acc(&mut self, a: Word, b: Word, acc: Word) -> Word {
+        let i = self.int_dot();
+        let acc = self.b.bitcast(i, None, acc).unwrap();
+        let r = self.b.s_dot_acc_sat(i, None, a, b, acc, Some(spirv::PackedVectorFormat::PackedVectorFormat4x8Bit)).unwrap();
+        self.b.bitcast(self.t.u32, None, r).unwrap()
+    }
+
+    fn img_var(&mut self, binding: u32, ty: Word) -> Word {
+        let p = self.ptr(spirv::StorageClass::UniformConstant, ty);
+        let var = self.b.id();
+        self.b.module_mut().types_global_values.push(Instruction::new(
+            spirv::Op::Variable,
+            Some(p),
+            Some(var),
+            vec![Operand::StorageClass(spirv::StorageClass::UniformConstant)],
+        ));
+        self.b.decorate(var, spirv::Decoration::DescriptorSet, [Operand::LiteralBit32(0)]);
+        self.b.decorate(var, spirv::Decoration::Binding, [Operand::LiteralBit32(binding)]);
+        self.globals.push(var);
+        var
+    }
+
+    fn img_types(&mut self, elem: ImgElem, dim: spirv::Dim) -> (Word, Word) {
+        let st = match elem {
+            ImgElem::F32 => self.t.f32,
+            ImgElem::U32 => self.t.u32,
+        };
+        let vec = self.b.type_vector(st, 4);
+        (self.b.type_image(st, dim, 0, 0, 0, 1, spirv::ImageFormat::Unknown, None), vec)
+    }
+
+    /// A 2-D sampled image at `binding` (descriptor `SAMPLED_IMAGE`), read texel by texel with [`Kernel::fetch`].
+    pub fn image2d(&mut self, binding: u32, elem: ImgElem) -> Img {
+        let (ty, vec) = self.img_types(elem, spirv::Dim::Dim2D);
+        let var = self.img_var(binding, ty);
+        Img { var, ty, image_ty: ty, vec, buffer: false, sampled: false }
+    }
+
+    /// A 2-D combined image sampler at `binding` (descriptor `COMBINED_IMAGE_SAMPLER`): [`Kernel::sample_lod0`],
+    /// [`Kernel::gather`], and [`Kernel::fetch`] through `OpImage`.
+    pub fn sampler2d(&mut self, binding: u32, elem: ImgElem) -> Img {
+        let (ity, vec) = self.img_types(elem, spirv::Dim::Dim2D);
+        let ty = self.b.type_sampled_image(ity);
+        let var = self.img_var(binding, ty);
+        Img { var, ty, image_ty: ity, vec, buffer: false, sampled: true }
+    }
+
+    /// A uniform texel buffer at `binding` (descriptor `UNIFORM_TEXEL_BUFFER`, capability `SampledBuffer`).
+    pub fn typed_texel_buffer(&mut self, binding: u32, elem: ImgElem) -> Img {
+        self.need_cap(spirv::Capability::SampledBuffer);
+        let (ty, vec) = self.img_types(elem, spirv::Dim::DimBuffer);
+        let var = self.img_var(binding, ty);
+        Img { var, ty, image_ty: ty, vec, buffer: true, sampled: false }
+    }
+
+    fn ivec2(&mut self, x: Word, y: Word) -> Word {
+        let i = self.b.type_int(32, 1);
+        let v = self.b.type_vector(i, 2);
+        let x = self.b.bitcast(i, None, x).unwrap();
+        let y = self.b.bitcast(i, None, y).unwrap();
+        self.b.composite_construct(v, None, [x, y]).unwrap()
+    }
+
+    /// `OpImageFetch` of texel `(x, y)` (`u32` coordinates; `y` ignored for a texel buffer), level 0: a `vec4` of the
+    /// image's sampled type ([`Kernel::fcomp`], [`Kernel::comp`]).
+    pub fn fetch(&mut self, img: Img, x: Word, y: Word) -> Word {
+        let loaded = self.b.load(img.ty, None, img.var, None, []).unwrap();
+        let image = if img.sampled { self.b.image(img.image_ty, None, loaded).unwrap() } else { loaded };
+        if img.buffer {
+            let i = self.b.type_int(32, 1);
+            let xi = self.b.bitcast(i, None, x).unwrap();
+            self.b.image_fetch(img.vec, None, image, xi, None, []).unwrap()
+        } else {
+            let c = self.ivec2(x, y);
+            let i = self.b.type_int(32, 1);
+            let zero = self.b.constant_bit32(i, 0);
+            self.b.image_fetch(img.vec, None, image, c, Some(spirv::ImageOperands::LOD), [Operand::IdRef(zero)]).unwrap()
+        }
+    }
+
+    fn vec2f(&mut self, u: Word, v: Word) -> Word {
+        let t = self.t.v2f32;
+        self.b.composite_construct(t, None, [u, v]).unwrap()
+    }
+
+    /// `OpImageSampleExplicitLod` at `(u, v)` (f32; texel units with an unnormalised sampler), level 0.
+    pub fn sample_lod0(&mut self, img: Img, u: Word, v: Word) -> Word {
+        let loaded = self.b.load(img.ty, None, img.var, None, []).unwrap();
+        let c = self.vec2f(u, v);
+        let zero = self.f(0.0);
+        self.b.image_sample_explicit_lod(img.vec, None, loaded, c, spirv::ImageOperands::LOD, [Operand::IdRef(zero)]).unwrap()
+    }
+
+    /// `OpImageGather` of component `component` of the 2 × 2 texels around `(u, v)` (normalised coordinates: a gather
+    /// does not take an unnormalised sampler).
+    pub fn gather(&mut self, img: Img, u: Word, v: Word, component: u32) -> Word {
+        let loaded = self.b.load(img.ty, None, img.var, None, []).unwrap();
+        let c = self.vec2f(u, v);
+        let i = self.b.type_int(32, 1);
+        let comp = self.b.constant_bit32(i, component);
+        self.b.image_gather(img.vec, None, loaded, c, comp, None, []).unwrap()
+    }
+
+    /// The `vec4` type of f32.
+    pub fn ty_vec4f(&mut self) -> Word {
+        self.b.type_vector(self.t.f32, 4)
+    }
+
+    /// Component `i` of a `vec4` of f32.
+    pub fn image_fcomp(&mut self, v: Word, i: u32) -> Word {
+        self.b.composite_extract(self.t.f32, None, v, [i]).unwrap()
+    }
+
+    /// A `vec4` of four f32.
+    pub fn vec4f(&mut self, c: [Word; 4]) -> Word {
+        let t = self.ty_vec4f();
+        self.b.composite_construct(t, None, c).unwrap()
+    }
+
+    /// The four f32 of a `uvec4`'s bits.
+    pub fn vec4f_from_bits(&mut self, v: Word) -> Word {
+        let t = self.ty_vec4f();
+        self.b.bitcast(t, None, v).unwrap()
+    }
+
+    /// `OpDot` of two `vec4` of f32.
+    pub fn dot4(&mut self, a: Word, b: Word) -> Word {
+        self.b.dot(self.t.f32, None, a, b).unwrap()
+    }
+
+    /// `a · b + c` on `vec4` of f32, fused (GLSL `Fma`).
+    pub fn fma4(&mut self, a: Word, b: Word, c: Word) -> Word {
+        let t = self.ty_vec4f();
+        self.b.ext_inst(t, None, self.glsl, glsl::FMA, [Operand::IdRef(a), Operand::IdRef(b), Operand::IdRef(c)]).unwrap()
+    }
+
+    /// `a · s` (`vec4` times scalar f32).
+    pub fn vscale4(&mut self, a: Word, s: Word) -> Word {
+        let t = self.ty_vec4f();
+        self.b.vector_times_scalar(t, None, a, s).unwrap()
+    }
+
+    /// `float(v)` of each component of a `uvec4`.
+    pub fn u2f4(&mut self, v: Word) -> Word {
+        let t = self.ty_vec4f();
+        self.b.convert_u_to_f(t, None, v).unwrap()
+    }
+}
 
 /// Write `words` to `dir/name.spv` when a dump directory is set.
 pub fn dump(dir: Option<&std::path::Path>, name: &str, words: &[u32]) {

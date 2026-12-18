@@ -121,6 +121,7 @@ pub struct Gpu {
     pub subgroup: u32,
     pub min_subgroup: u32,
     pub max_subgroup: u32,
+    pub max_workgroup_subgroups: u32,
     /// Pipelines require their subgroup size explicitly; false when the size is
     /// fixed and the driver does not accept the requirement.
     pub require_subgroup: bool,
@@ -149,6 +150,11 @@ pub struct Gpu {
     /// The int8 tile of the KHR GEMMs, rows × K of an s8 · s8 → s32 subgroup-scope matrix 16 columns wide: 16 × 32 (NVIDIA),
     /// 16 × 16 (RADV), 8 × 32 (ANV, Xe2); `None` when the device offers none of them.
     pub int8_tile: Option<(u32, u32)>,
+    /// Whether the device was created with Vulkan's `vulkanMemoryModel`.
+    pub memory_model: bool,
+    pub bf16_matrix_16: bool,
+    /// `shaderIntegerDotProduct` (Vulkan 1.3) enabled when the device offers it: `OpSDot` and kin ([`crate::spv::Kernel::sdot4x8`]).
+    pub int_dot: bool,
     /// A transfer-only queue (the DMA engines), when the device has a family of one: copies that run beside the compute
     /// queue's kernels.
     pub xfer: Option<Xfer>,
@@ -239,6 +245,7 @@ impl Gpu {
         let bf16 = !f16 && bf16_dev;
         let coop_f16 = f16 && coopmat && f12.shader_float16 == vk::TRUE;
         let coop16 = bf16 || coop_f16;
+        let mut bf16_matrix_16 = false;
         let float16 = f16 && f12.shader_float16 == vk::TRUE;
         let coopmat2 = coopmat
             && fcm2.workgroup_scope == vk::TRUE
@@ -270,6 +277,9 @@ impl Gpu {
             for c in unsafe { coop.get_physical_device_cooperative_matrix_properties(physical) }.unwrap_or_default() {
                 let b = vk::ComponentTypeKHR::from_raw(1_000_141_000);
                 if c.a_type == b && c.b_type == b && c.c_type == vk::ComponentTypeKHR::FLOAT32 && c.scope == vk::ScopeKHR::SUBGROUP {
+                    if c.result_type == vk::ComponentTypeKHR::FLOAT32 && (c.m_size, c.n_size, c.k_size) == (16, 16, 16) {
+                        bf16_matrix_16 = true;
+                    }
                     coopmat_bf16_tiles.push((c.m_size, c.n_size, c.k_size));
                 }
             }
@@ -350,8 +360,8 @@ impl Gpu {
             .vulkan_memory_model(memory_model)
             .vulkan_memory_model_device_scope(memory_model && f12.vulkan_memory_model_device_scope == vk::TRUE);
         // The integer dot product of packed bytes (the Q4 matvec's `q4.dot`), where the device has it.
-        let idot = f13.shader_integer_dot_product == vk::TRUE;
-        let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true).shader_integer_dot_product(idot);
+        let int_dot = f13.shader_integer_dot_product == vk::TRUE;
+        let mut e13 = vk::PhysicalDeviceVulkan13Features::default().subgroup_size_control(true).compute_full_subgroups(true).shader_integer_dot_product(int_dot);
         let mut ecm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut ebf = Bfloat16Features { shader_bfloat16_type: vk::TRUE, shader_bfloat16_cooperative_matrix: vk::TRUE, ..Default::default() };
         let mut ecm2 = Coopmat2Features {
@@ -427,6 +437,7 @@ impl Gpu {
             subgroup: chosen,
             min_subgroup: min_sg,
             max_subgroup: max_sg,
+            max_workgroup_subgroups: sg_props.max_compute_workgroup_subgroups,
             require_subgroup,
             coopmat,
             coop16,
@@ -438,6 +449,9 @@ impl Gpu {
             coopmat_bf16_tiles,
             int8,
             int8_tile,
+            memory_model,
+            bf16_matrix_16,
+            int_dot,
             stamp_bits,
             xfer,
             timeline,

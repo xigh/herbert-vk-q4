@@ -549,7 +549,7 @@ mod tests {
         let map = Arc::new(unsafe { Mmap::map(&std::fs::File::open(dir.join(ngram8::FILE_NAME)).unwrap()) }.unwrap());
         let t = ngram8::table_for(&ngram8::parse(&map).unwrap(), &src).unwrap().clone();
         let q = Qwen4 { hc: 0, lowrank: 0, ple_layers: vec![1], ple_dim: 16, ple_conv: 0, ngram: 3, heads_per_ngram: 1, eos: 2, budget: 0, compress: 0, index_heads: 4, index_dim: 128 };
-        let mut n = Ngram::from_int8(&q, src, map.clone(), t, 50).unwrap();
+        let mut n = Ngram::from_int8(&q, src, map.clone(), crate::vk::ngramq::Table::from_int8(t), 50).unwrap();
         for token in [5u32, 9, 2, 7, 7, 1, 30] {
             let mut want = Vec::new();
             for r in n.rows(token) {

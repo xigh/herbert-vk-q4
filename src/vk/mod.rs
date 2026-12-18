@@ -41,3 +41,11 @@ pub mod tuning;
 pub mod types;
 pub mod xlmr;
 pub mod xlmr_kernels;
+
+pub mod gpt_oss;
+pub mod gpt_oss_engine;
+pub mod gpt_oss_dense;
+pub mod gpt_oss_flash;
+pub mod gpt_oss_split;
+pub mod gpt_oss_decode;
+pub mod nemochonk;

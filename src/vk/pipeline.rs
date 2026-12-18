@@ -128,6 +128,18 @@ impl Pipeline {
     /// disjoint memory (XLM-RoBERTa's attention of each input of a batch) run
     /// side by side, a barrier after the last of them.
     pub fn dispatch_unordered(&self, gpu: &Gpu, cb: vk::CommandBuffer, ranges: &[Range], groups: u32) {
+        let (gx, gy) = fold_groups(groups);
+        self.dispatch_independent(gpu, cb, ranges, gx, gy);
+    }
+
+    pub(crate) fn dispatch_grid(&self, gpu: &Gpu, cb: vk::CommandBuffer, ranges: &[Range], gx: u32, gy: u32) {
+        self.dispatch_independent(gpu, cb, ranges, gx, gy);
+        gpu.barrier(cb);
+    }
+
+    /// For independent writes to disjoint ranges. The caller must insert
+    /// the appropriate memory barrier before any dependent command.
+    pub(crate) fn dispatch_independent(&self, gpu: &Gpu, cb: vk::CommandBuffer, ranges: &[Range], gx: u32, gy: u32) {
         assert_eq!(ranges.len() as u32, self.bindings, "{}: {} ranges for {} bindings", self.name, ranges.len(), self.bindings);
         let infos: Vec<vk::DescriptorBufferInfo> =
             ranges.iter().map(|r| vk::DescriptorBufferInfo::default().buffer(r.buf).offset(r.offset).range(r.size)).collect();
@@ -165,7 +177,6 @@ impl Pipeline {
                 }
             })
             .collect();
-        let (gx, gy) = fold_groups(groups);
         unsafe {
             gpu.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             gpu.push.cmd_push_descriptor_set(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &writes);

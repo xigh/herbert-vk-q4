@@ -63,3 +63,22 @@ The FP16 logits at the last prompt position matched byte for byte at 8k and 16k 
 ## Article
 
 These measurements are discussed (in French) in [On descend d'un cran : #009 ce que quatre bits ne disent pas](https://philippe-anel.fr/fr/blog/2026/12/15/on-descend-9-quatre-bits/).
+
+## Experimental MXFP4 command-line tools
+
+The standalone binaries read local checkpoints. The HTTP server keeps its existing model selection.
+Build the two tools with `cargo build --release --locked --bin herbert-gpt-oss-vulkan --bin herbert-nemochonk`.
+
+For GPT-OSS-20B, pass a Vulkan device name fragment, comma-separated token IDs, context capacity and generation length. Use `@prompt.txt` in place of the IDs for a raw text file. An optional final argument names a file for FP32 logits.
+
+```sh
+target/release/herbert-gpt-oss-vulkan "$GPT_OSS_DIR" nvidia 1,2,3 256 16
+```
+
+For Mistral NemoChonk Nano 95B-A7B, point the tool at the native MXFP4 shards and Tekken tokenizer. Expert weights are streamed on demand. The host needs enough memory and storage for the checkpoint. Use `--slots` to adjust the GPU expert cache. Image input and multi-token prediction can be exercised separately.
+
+```sh
+target/release/herbert-nemochonk "$NANO_DIR" --prompt "What is 12 times 7?" --max-tokens 32
+target/release/herbert-nemochonk "$NANO_DIR" --prompt "Describe this picture." --image image.png --max-tokens 64
+target/release/herbert-nemochonk "$NANO_DIR" --prompt "Count to ten." --mtp --max-tokens 32
+```

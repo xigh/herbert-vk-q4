@@ -760,3 +760,6 @@ fn log_stats(st: &HalfStats, how: &str) {
 }
 
 pub mod gemma;
+
+pub mod gpt_oss;
+pub mod nemochonk;
