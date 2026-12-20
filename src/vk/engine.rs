@@ -45,6 +45,8 @@ use crate::core::bf16::{as_bytes, Bf16};
 
 #[path = "qwen4_mtp.rs"]
 mod qwen4_mtp;
+#[path = "qwen4_kv_trial.rs"]
+mod qwen4_kv_trial;
 use crate::core::config::Config;
 use crate::core::error::{HerbertError, Result};
 use crate::model::Checkpoint;
@@ -163,6 +165,7 @@ struct MoeActs {
     route: Buffer,
     lists: Buffer,
     egu: Buffer,
+    decode_h: Option<Buffer>,
     ey: Buffer,
     esum: Buffer,
     sout: Buffer,
@@ -199,6 +202,8 @@ struct SegKernels {
     combine: usize,
     /// `moe.seg=2`: gate·up and down on f16 cooperative matrices against the Q4_0 stacks, no int8 quantiser: `(pipe, bm, bn)`.
     coop: Option<[(usize, u32, u32); 2]>,
+    /// Optional companion for tiles with at most 16 or 32 rows.
+    short: [Option<(usize, u32, u32)>; 2],
     /// P1: the same with `moe.segts`, for blocks of at most `prefill.smallm` rows.
     coop_small: Option<[(usize, u32, u32); 2]>,
 }
@@ -388,8 +393,10 @@ struct Weights {
     q8: HashMap<vk::Buffer, (Buffer, u64)>,
     /// The Q4_0 copies by tiles of 64 columns and 64 of K (`gemm.tuile`), the same layout otherwise (data, scales' offset).
     q4t: HashMap<vk::Buffer, (Buffer, u64)>,
+    expanded: HashMap<vk::Buffer, Buffer>,
     /// The matrices `weights.mix` keeps in int8 per block of 32 (their copy in `q8`) while the others are Q4_0.
     mixed: std::collections::HashSet<vk::Buffer>,
+    mixed_rows: std::collections::HashSet<vk::Buffer>,
     /// Qwen4: the model's last mixer of the streams, which feeds the head (no final norm).
     hc_mixer: Option<super::qwen4::HcW>,
 }
@@ -406,6 +413,7 @@ struct QMat {
     /// Kept in int8 per block of 32 next to the Q4_0 copies of the others (`weights.mix`): its Q4_0 copy is built for the cache
     /// but not uploaded.
     int8: bool,
+    row8: bool,
     /// Only an int8 copy, no Q4_0 one, not in the cache (`weights.mix` bit 4: the DeltaNet's `a`·`b` rows, also in `proj`).
     only8: bool,
     /// Its rows of zeros left out of the Q4 cache's fingerprint too (Qwen4's `[down; inject]`, padded for the block's GEMMs:
@@ -457,8 +465,39 @@ pub(crate) fn q4_cache_file(model_dir: &Path, o: &Options, file: &str) -> Option
 /// The Q4_0 copies (`want_q4`, read from the cache at `cache` when it was made for these matrices and this checkpoint, built and
 /// written there otherwise) and the int8 ones (`q8_mode` 1 per block, 2 per row; built), by key buffer.
 #[allow(clippy::type_complexity)]
-fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], want_q4: bool, q8_mode: u32, cache: Option<PathBuf>, tuiles: &[(usize, usize)]) -> Result<(HashMap<vk::Buffer, (Buffer, u64)>, HashMap<vk::Buffer, (Buffer, u64)>, HashMap<vk::Buffer, (Buffer, u64)>)> {
+type HostMatrix = (Vec<u8>, u64, f64, f64);
+type HostSet = (String, HashMap<String, HostMatrix>);
+thread_local! {
+    static LAB_HOST: std::cell::RefCell<Option<HostSet>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Share immutable, unpacked Q4 bytes during a sequential laboratory sweep.
+/// The caller keeps a single checkpoint fixed throughout. No file is written.
+/// Only host copies survive the destruction of each Vulkan device.
+pub fn with_resident_q4<R>(f: impl FnOnce() -> R) -> R {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) { LAB_HOST.with(|v| { v.borrow_mut().take(); }); }
+    }
+    LAB_HOST.with(|v| {
+        assert!(v.borrow().is_none());
+        *v.borrow_mut() = Some(Default::default());
+    });
+    let _scope = Scope;
+    f()
+}
+
+fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], want_q4: bool, q8_mode: u32, cache: Option<PathBuf>, tuiles: &[(usize, usize)], frag: u32, refine: bool, single: bool, expand:u32, expanded:&mut HashMap<vk::Buffer, Buffer>) -> Result<(HashMap<vk::Buffer, (Buffer, u64)>, HashMap<vk::Buffer, (Buffer, u64)>, HashMap<vk::Buffer, (Buffer, u64)>)> {
     let (mut w4, mut w8, mut w4t) = (HashMap::new(), HashMap::new(), HashMap::new());
+    let expand_role = |m:&QMat| {
+        let role=match m.name.split_once('.').map(|(_,role)|role) {
+            Some("proj"|"out") => 2,
+            Some("qkv"|"o") => 4,
+            Some("gate_up"|"down") => 8,
+            _ => 0,
+        };
+        role!=0 && (expand & (1|role))!=0
+    };
     if !want_q4 && q8_mode == 0 {
         return Ok((w4, w8, w4t));
     }
@@ -503,16 +542,34 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
             .collect();
         // An adapted checkpoint (`model::adapt`): the adaptation's version in the fingerprint, a matrix of no bytes that only
         // names it, so that a cache of an earlier adaptation is stale; Qwen3.5's fingerprint unchanged.
-        let fp = cache.as_ref().map(|_| match ck.adaptation() {
+        let quantizer = if refine { "Q36 Q4 clip8 ls5 v1" } else { super::q4cache::QUANTIZER };
+        let cache = cache.map(|p| if refine { p.with_file_name(format!("{}.q36clip8ls5",p.file_name().unwrap().to_string_lossy())) } else { p });
+        let resident = cache.is_none() && LAB_HOST.with(|v| v.borrow().is_some());
+        // A sweep may cross the QSA threshold. Those ten optional projections
+        // are always read anew, never included in the resident host set.
+        let mut common = Vec::new();
+        let fingerprint_sources = if resident {
+            common.extend(sources.iter().filter(|(k, ..)| !k.ends_with(".qsa.qk")).cloned());
+            &common
+        } else { &sources };
+        let fp = (resident || cache.is_some()).then(|| match ck.adaptation() {
             Some(v) => {
-                let mut with = sources.clone();
+                let mut with = fingerprint_sources.clone();
                 with.push((v.to_string(), Vec::new(), 0, 0));
-                super::q4cache::fingerprint(&with)
+                super::q4cache::fingerprint_for(quantizer, &with)
             }
-            None => super::q4cache::fingerprint(&sources),
+            None => super::q4cache::fingerprint_for(quantizer, fingerprint_sources),
         });
+        let mut host = if resident { LAB_HOST.with(|v| v.borrow_mut().take()) } else { None };
+        if let Some((id, _)) = &mut host {
+            let key = format!("{:?}/{}", ck.dir, fp.as_ref().unwrap());
+            if !id.is_empty() && *id != key {
+                return Err(HerbertError::Config("resident sweep changed checkpoint or quantizer".into()));
+            }
+            *id = key;
+        }
         let opened = match (&cache, &fp) {
-            (Some(path), Some(fp)) if path.exists() => match super::q4cache::Q4Cache::open(path, fp) {
+            (Some(path), Some(fp)) if path.exists() => match super::q4cache::Q4Cache::open_for(path, fp, quantizer) {
                 Ok(Ok(c)) => Some(c),
                 Ok(Err(why)) => {
                     eprintln!("[q4cache] {}: {why}: built again and rewritten", path.display());
@@ -539,9 +596,18 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
         for (m, r) in mats.iter().zip(&raws).filter(|(m, _)| !m.only8) {
             let (zr, n) = (zero_rows(m), m.n - zero_rows(m));
             let place = if m.host { Place::Host } else { Place::Device };
-            let by_tiles = !m.host && m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && tuiles.contains(&(m.k, m.n));
+            if m.int8 && !resident && cache.is_none() && single && m.name.contains(".experts.") {
+                // In a one-shot hybrid load these stacks are used only in Q8.
+                continue;
+            }
+            let expert_pack = frag % 20 >= 10 && m.name.contains(".experts.");
+            let by_tiles = expert_pack || !m.host && m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && tuiles.contains(&(m.k, m.n));
             let pack_up = |arena: &mut Arena, bytes: &[u8], so: u64| -> Result<(Buffer, u64)> {
                 let (dl, sl) = (m.n * m.k / 2, m.n * m.k / 16);
+                if expert_pack {
+                    let all = super::q36_wmma::pack_mode(bytes, so as usize, m.n, m.k, frag < 20);
+                    return Ok((arena.alloc_with(gpu, &all, Place::Device)?, so));
+                }
                 let (pw, ps) = super::probe::pack_q4_tiles(&bytes[..dl], &bytes[so as usize..so as usize + sl], m.n, m.k, 64, 2);
                 let mut all = vec![0u8; bytes.len()];
                 all[..dl].copy_from_slice(&pw);
@@ -558,13 +624,24 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
                         pack_up(arena, &padded, so)?
                     });
                 }
+                if expand_role(m) {
+                    let mut half=super::quant::expand_q36(bytes,so,n,m.k,false);
+                    half.resize(m.n*m.k,0);
+                    expanded.insert(m.key.buf,arena.alloc_with(gpu,as_bytes(&half),Place::Device)?);
+                }
+                if single && expert_pack {
+                    // Both maps are aliases. The arena owns this allocation once.
+                    return Ok(tiles.expect("expert tile"));
+                }
                 if zr == 0 {
                     return Ok((arena.alloc_with(gpu, bytes, place)?, so));
                 }
                 let (padded, so) = super::quant::pad_q4(bytes, so, n, m.k, zr);
                 Ok((arena.alloc_with(gpu, &padded, place)?, so))
             };
-            let qb = match opened.as_ref().and_then(|c| c.get(&m.name, n, m.k)) {
+            let borrowed = host.as_ref().and_then(|(_, matrices)| matrices.get(&m.name))
+                .map(|(bytes, so, sw, se)| (bytes.as_slice(), *so, *sw, *se));
+            let qb = match borrowed.or_else(|| opened.as_ref().and_then(|c| c.get(&m.name, n, m.k))) {
                 Some((bytes, so, sw, se)) => {
                     from_cache += 1;
                     (ss_w, ss_e, bytes_all) = (ss_w + sw, ss_e + se, bytes_all + bytes.len() as u64);
@@ -574,7 +651,7 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
                     up(arena, bytes, so)?
                 }
                 None => {
-                    let (bytes, so, sw, se) = super::quant::quantize_q4(&joined(&r[..lead(m, r)]), n, m.k);
+                    let (bytes, so, sw, se) = super::quant::quantize_q4_fit(&joined(&r[..lead(m, r)]), n, m.k, refine);
                     (ss_w, ss_e, bytes_all) = (ss_w + sw, ss_e + se, bytes_all + bytes.len() as u64);
                     if let Some(w) = writer.as_mut() {
                         if let Err(e) = w.add(&m.name, n, m.k, so, sw, se, &bytes) {
@@ -582,10 +659,12 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
                             writer.take().expect("writer").abandon();
                         }
                     }
-                    if m.int8 {
-                        continue;
+                    let uploaded = if m.int8 { None } else { Some(up(arena, &bytes, so)?) };
+                    if let Some((_, matrices)) = &mut host {
+                        if !m.name.ends_with(".qsa.qk") { matrices.insert(m.name.clone(), (bytes, so, sw, se)); }
                     }
-                    up(arena, &bytes, so)?
+                    let Some(buf) = uploaded else { continue };
+                    buf
                 }
             };
             w4.insert(m.key.buf, qb);
@@ -593,7 +672,9 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
                 w4t.insert(m.key.buf, t);
             }
         }
+        if resident { LAB_HOST.with(|v| *v.borrow_mut() = host); }
         let how = match (&cache, &opened) {
+            _ if resident => format!("{from_cache} from resident host weights"),
             (Some(p), Some(_)) if from_cache == sources.len() => format!("read from {}", p.display()),
             (Some(p), Some(_)) => format!("{from_cache} read from {}, the others built,", p.display()),
             _ => "built".into(),
@@ -601,7 +682,7 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
         eprintln!("[q4] {} Q4_0 weight matrices ({} MiB) {how} in {:.1} s, relative RMS error {:.2e}", sources.len(), bytes_all >> 20, t0.elapsed().as_secs_f64(), (ss_e / ss_w.max(f64::MIN_POSITIVE)).sqrt());
         if let (Some(w), Some(fp), Some(path)) = (writer, &fp, &cache) {
             let t1 = Instant::now();
-            match w.finish(fp) {
+            match w.finish_for(fp, quantizer) {
                 Ok(b) => eprintln!("[q4cache] {} written ({} MiB, fingerprint {fp}) in {:.1} s", path.display(), b >> 20, t1.elapsed().as_secs_f64()),
                 Err(e) => eprintln!("[q4cache] {}: {e}: not written", path.display()),
             }
@@ -610,20 +691,57 @@ fn build_copies(arena: &mut Arena, gpu: &Gpu, ck: &Checkpoint, mats: &[QMat], wa
     if q8_mode != 0 || mats.iter().any(|m| m.int8) {
         let t0 = Instant::now();
         let (mut bytes_all, mut count) = (0u64, 0usize);
+        // Keep only the dense companions of the resident Q4 set. A standalone
+        // Q8 model can exceed the remaining host memory and bypasses this.
+        let mut host8 = if want_q4 && expand == 0 { LAB_HOST.with(|v| v.borrow_mut().take()) } else { None };
+        let mut hits=0;
         for (m, r) in mats.iter().zip(&raws) {
             // The matrices `weights.mix` keeps in int8: per block of 32, whatever `weights.q8` says of the others.
-            let mode = if m.int8 { 1 } else { q8_mode };
+            let mode = if m.row8 { 2 } else if m.int8 { 1 } else { q8_mode };
             if mode == 0 {
                 continue;
             }
-            let (bytes, so) = super::quant::quantize_q8(&super::quant::bf16_to_f16_halves(&joined(r)), m.n, m.k, mode == 2);
+            let key = format!("Q8/{mode}/{}/{}/{}",m.name,m.n,m.k);
+            let reuse = !m.only8 && !m.name.contains(".experts.") && host8.is_some();
+            if reuse {
+                if let Some((bytes,so,_,_)) = host8.as_ref().and_then(|(_,store)|store.get(&key)) {
+                    bytes_all += bytes.len() as u64;
+                    count += 1;
+                    hits += 1;
+                    w8.insert(m.key.buf, (arena.alloc_with(gpu, bytes, if m.host { Place::Host } else { Place::Device })?, *so));
+                    continue;
+                }
+            }
+            let (bytes, so) = super::quant::quantize_q8(&super::quant::bf16_to_f16_parallel(&joined(r)), m.n, m.k, mode == 2);
             (bytes_all, count) = (bytes_all + bytes.len() as u64, count + 1);
+            if single && frag < 20 && m.name.contains(".experts.") {
+                let packed=super::qwen4_expert8::pack(&bytes,so as usize,m.n,m.k);
+                let buf=arena.alloc_with(gpu,&packed,Place::Device)?;
+                w8.insert(m.key.buf,(buf,so));
+                w4t.insert(m.key.buf,(buf,so));
+                continue;
+            }
+            if expand_role(m) {
+                let half=super::quant::expand_q36(&bytes,so,m.n,m.k,true);
+                expanded.insert(m.key.buf,arena.alloc_with(gpu,as_bytes(&half),Place::Device)?);
+            }
             w8.insert(m.key.buf, (arena.alloc_with(gpu, &bytes, if m.host { Place::Host } else { Place::Device })?, so));
+            if reuse {
+                if let Some((_, store)) = &mut host8 {
+                    store.insert(key,(bytes,so,0.,0.));
+                }
+            }
         }
-        eprintln!("[q8] {count} int8 weight matrices ({} MiB, {}) built in {:.1} s", bytes_all >> 20, if q8_mode == 2 { "per row" } else { "per block of 32" }, t0.elapsed().as_secs_f64());
+        if host8.is_some() {
+            eprintln!("[lab] {hits} resident Q8 matrices");
+            LAB_HOST.with(|v| *v.borrow_mut() = host8);
+        }
+        eprintln!("[q8] {count} int8 weight matrices ({} MiB, {}) built in {:.1} s", bytes_all >> 20, if q8_mode == 2 { "per row" } else if mats.iter().any(|m| m.row8) { "row or block, see weights.row8" } else { "per block of 32" }, t0.elapsed().as_secs_f64());
     }
-    if !w4t.is_empty() {
-        eprintln!("[q4] {} matrices again by tiles of 64 x 64 ({} MiB)", w4t.len(), w4t.values().map(|v: &(Buffer, u64)| v.0.size).sum::<u64>() >> 20);
+    if single {
+        eprintln!("[q36] shared 16 x 32 layout for {} expert matrices",w4t.len());
+    } else if !w4t.is_empty() {
+        eprintln!("[q4] {} matrices again by tiles of {} ({} MiB)", w4t.len(), if frag % 20 >= 10 { "16 x 32" } else { "64 x 64" }, w4t.values().map(|v: &(Buffer, u64)| v.0.size).sum::<u64>() >> 20);
     }
     Ok((w4, w8, w4t))
 }
@@ -1245,15 +1363,16 @@ fn ab_rows(delta: DeltaShape) -> u32 {
 /// The prefill's projections `(k, n, out, fmt)`: gate·up, down (and the shared expert's into its buffer), q·k·v, o, and the
 /// DeltaNet's projection (padded) and output;
 /// `fmt` the format of their copies (`QSpec::of`), int8 per block for the DeltaNet's output under `weights.mix` bit 2.
-fn prefill_shapes(c: &Config, attn: AttnShape, delta: DeltaShape, has_delta: bool, fmt: u32, mix: u32) -> Vec<(u32, u32, Out, u32)> {
+fn prefill_shapes(c: &Config, attn: AttnShape, delta: DeltaShape, has_delta: bool, fmt: u32, mix: u32, row8: u32) -> Vec<(u32, u32, Out, u32)> {
     let (h, i) = (c.hidden_size as u32, c.intermediate_size as u32);
-    let mut v = vec![(h, 2 * i, Out::Bf16, fmt), (i, h, Out::Residual, fmt), (h, attn.qkv_width(), Out::Bf16, fmt), (attn.out_width(), h, Out::Residual, fmt)];
+    let dense = |bit: u32| if row8 & bit != 0 { 2 } else if mix & bit != 0 { 1 } else { fmt };
+    let mut v = vec![(h, 2 * i, Out::Bf16, dense(64)), (i, h, Out::Residual, dense(64)), (h, attn.qkv_width(), Out::Bf16, dense(16)), (attn.out_width(), h, Out::Residual, dense(32))];
     // `qwen3_5_moe`: the shared expert's `down` into its own buffer.
     if c.moe.is_some() {
-        v.push((i, h, Out::Bf16, fmt));
+        v.push((i, h, Out::Bf16, dense(64)));
     }
     if has_delta {
-        v.extend([(h, delta.proj_width(), ACT_OUT, fmt), (delta.value(), h, Out::Residual, if mix & 2 != 0 { 1 } else { fmt })]);
+        v.extend([(h, delta.proj_width(), ACT_OUT, dense(8)), (delta.value(), h, Out::Residual, dense(2))]);
         if mix & 4 != 0 && fmt >= 3 {
             v.push((h, ab_rows(delta), ACT_OUT, 1));
         }
@@ -1261,9 +1380,9 @@ fn prefill_shapes(c: &Config, attn: AttnShape, delta: DeltaShape, has_delta: boo
     // Qwen4: the mixers of the streams' `[down; inject]` (padded, `Qwen4::dn_rows`) and `up`, the PLE's `[key; value]`.
     if let Some(q) = &c.qwen4 {
         let (hh, lr) = ((q.hc * c.hidden_size) as u32, q.lowrank as u32);
-        v.extend([(hh, q.dn_rows() as u32, Out::Bf16, fmt), (lr, hh, Out::Bf16, fmt)]);
+        v.extend([(hh, q.dn_rows() as u32, Out::Bf16, dense(128)), (lr, hh, Out::Bf16, dense(128))]);
         if !q.ple_layers.is_empty() {
-            v.push((q.ple_dim as u32, hh + h, Out::Bf16, fmt));
+            v.push((q.ple_dim as u32, hh + h, Out::Bf16, dense(512)));
         }
     }
     // LFM3's sandwich norms: `o`, `down` and the short conv's `out_proj` into `xn` (16 bits), normed, then added.
@@ -1300,8 +1419,12 @@ impl Pipes<'_> {
             return Ok(i);
         }
         crate::spv::dump(self.dump.as_deref(), &e.name, &e.words);
+        if let Some(dir) = self.dump.as_ref().filter(|_| std::env::var_os("Q4_REPLAY").is_some()) {
+            std::fs::write(dir.join(format!("{}.layout",e.name)),format!("{} {} {}",e.bindings,e.subgroup,e.texel))?;
+        }
         self.words += e.words.len();
         let built = Instant::now();
+        if std::env::var_os("Q36_ISA").is_some() { eprintln!("[q36_isa] {}", e.name); }
         let p = Pipeline::new(self.gpu, &e)?;
         self.build += built.elapsed().as_secs_f64();
         self.list.push(p);
@@ -1341,7 +1464,10 @@ impl Engine {
         // The recurrent state's format (`state`), before any kernel is emitted: the kernels that bind it, its buffers and the
         // snapshots follow.
         crate::spv::set_state_f32(tuning.state_f32 != 0);
-        crate::spv::set_q4_dot(if cfg.qwen4.is_some() { tuning.q4_dot } else { 0 });
+        if tuning.moe_decode != 0 && (cfg.moe.is_none() || cfg.moe_lfm.is_some() || cfg.qwen4.is_some() || tuning.weights_q4 == 0) {
+            return Err(HerbertError::Backend("moe.decode requires Qwen3.5/3.6 MoE Q4".into()));
+        }
+        crate::spv::set_q4_dot(if cfg.qwen4.is_some() || tuning.moe_decode != 0 { tuning.q4_dot } else { 0 });
         // The quantised copies replace the 16-bit weights on the device (`weights.drop`, default) once they are built.
         let drop16 = (tuning.weights_q4 != 0 || tuning.weights_q8 != 0) && tuning.weights_drop != 0;
         // The prefill's projections on the int8 GEMMs against those copies (Q4_0, else per-row int8) when every shape of the
@@ -1351,7 +1477,13 @@ impl Engine {
         let asked = |key: &str| o.tune.iter().any(|t| t.starts_with(key));
         // The format of the copies (`QSpec::of`); `weights.mix` keeps matrices in int8 next to the Q4_0 ones only.
         let fmt = if q4 { 3 } else { tuning.weights_q8 };
-        if !q4 {
+        // Full Q8 Qwen4 can use one scale per row for selected dense
+        // projections. Keep the experts and the other matrices in Q8_0.
+        // Preserve the usual no-Q4 behaviour for all existing profiles.
+        let row_groups_q8 = !q4 && cfg.qwen4.is_some() && tuning.weights_q8 == 1
+            && tuning.weights_ex8 == 3 && tuning.weights_row8 != 0
+            && tuning.weights_row8 == tuning.weights_mix;
+        if !q4 && !row_groups_q8 {
             tuning.weights_mix = 0;
         }
         // The Q4 GEMM's activations quantised per block of 32 (`gemm.q4ax`, as llama.cpp's q8_1), the default for Qwen
@@ -1520,6 +1652,106 @@ impl Engine {
             tuning.rec_slices = 0;
             tuning.weights_mix &= !4;
         }
+        // The native four-stream graph already selects km.opt, and has its own SwiGLU
+        // scratch. Only use the single-copy layout when all consumers agree.
+        let four = cfg.qwen4.is_some();
+        let four_35 = four && cfg.hidden_size == 2048 && cfg.intermediate_size == 512
+            && cfg.moe.is_some_and(|m| m.num_experts == 256 && m.top_k == 8 && m.inter == 512);
+        if tuning.weights_mix & !7 != 0 && (cfg.moe.is_none() || (four && !four_35) || cfg.moe_lfm.is_some() || tuning.weights_mix > (if four_35 { 1023 } else { 127 })) {
+            return Err(HerbertError::Backend("extended weights.mix needs a compatible Qwen MoE model".into()));
+        }
+        if four && tuning.q4_dnsplit > 1 && tuning.matvec_wave != 0 {
+            let waves = (128 / tuning.matvec_wave).max(1);
+            if !waves.is_multiple_of(tuning.q4_dnsplit) || tuning.q4_dncl > 1 {
+                return Err(HerbertError::Config(format!("q4.dnsplit must divide {waves} subgroups, with q4.dncl <= 1")));
+            }
+        }
+        if tuning.weights_mix & 128 != 0 && (tuning.q4_dnsplitk > 1 || tuning.q4_upfuse != 0
+            || tuning.q4_dnunroll != 0 || tuning.q4_dnact != 0 || tuning.q4_dnsplit > 0
+            || tuning.q4_dncl != 0 || tuning.q4_upcl != 0 || tuning.q4_dnrows != 0 || tuning.q4_uprows != 0) {
+            return Err(HerbertError::Backend("Qwen4 Q8 mixers require the plain HC projections".into()));
+        }
+        // The extra MTP layer uses the same Q4 routed stacks and the same
+        // segmented path. Keep the 4-bit draft head and FC contract intact.
+        let tiled_draft = four_35 && q4 && tuning.weights_q8 == 0
+            && tuning.weights_mix == 0 && tuning.weights_ex8 == 0
+            && tuning.moe_single == 2 && tuning.moe_frag == 14
+            && tuning.moe_mfrag == 2 && tuning.moe_dfrag == 4
+            && tuning.moe_direct == 3 && tuning.moe_grid == 3
+            && tuning.moe_cold == 0 && tuning.mtp_draft == 1;
+        if four && (tuning.weights_mix & !7 != 0 || tuning.moe_single != 0)
+            && (tuning.q4_osplit > 1 || tuning.q4_psplit > 1 || tuning.q4_sgsplit > 1
+                || tuning.q4_glu != 0 || tuning.q4_pair != 0 || tuning.q4_pf != 0
+                || tuning.q4_dnfuse & 2 != 0 || (tuning.mtp_draft != 0 && !tiled_draft)) {
+            return Err(HerbertError::Backend("Qwen4 mixed or tiled copies require format-aware projections".into()));
+        }
+        if tuning.moe_single != 0 && (tuning.moe_frag % 20 < 10 || (tuning.moe_decode == 0 && !four_35) || tuning.q4_edswiglu == 0
+            || !matches!(tuning.moe_single,1|2|4) || !matches!(tuning.moe_wave,32|64) || !tuning.weights_host_layers.is_empty()) {
+            return Err(HerbertError::Backend("moe.single needs tiled experts, native Qwen4-35B or moe.decode=1, and q4.edswiglu=1".into()));
+        }
+        // Preserve the Q4 embedding and cache. Expert stacks selected here
+        // use the ordinary Q8_0 (32 values, one half scale) in both phases.
+        // A fully Q8 checkpoint uses the same block-of-32 scales as the mixed
+        // projections. Select the segmented kernels explicitly, leaving the
+        // original grouped matvec path available for comparison.
+        let four_int8 = four_35 && !q4 && tuning.weights_q8 == 1 && tuning.weights_ex8 == 3;
+        let plain_experts = tuning.q4_eucl == 0 && tuning.q4_euunroll == 0 && tuning.q4_edcl == 0
+            && tuning.q4_edunroll == 0 && tuning.q4_sdcl == 0 && tuning.q4_glu == 0
+            && tuning.q4_pair == 0 && tuning.q4_pf == 0 && tuning.mtp_draft == 0;
+        let striped8 = four_35 && tuning.weights_ex8 != 0 && tuning.moe_single > 0
+            && tuning.moe_seg == 2 && tuning.moe_grid == 3 && tuning.moe_direct == 3
+            && matches!(tuning.moe_frag,12|14) && tuning.moe_cold == 0;
+        if tuning.weights_ex8 != 0 && (tuning.weights_ex8 > 3 || (!q4 && !four_int8)
+            || (!striped8 && (tuning.moe_seg != 1 || tuning.moe_frag != 0))
+            || tuning.moe_tilepack != 0 || tuning.q4_eusplit > 1
+            || !matches!(tuning.moe_grid,2|3) || (four && !(four_35 && plain_experts)) || cfg.moe_lfm.is_some()
+            || !cfg.moe.is_some_and(|m| m.num_experts == 256 && m.top_k == 8)) {
+            return Err(HerbertError::Backend("weights.ex8 requires compatible compact experts and per-block Q8 scales".into()));
+        }
+        if tuning.weights_row8 != 0 && (tuning.weights_row8 & !250 != 0
+            || tuning.weights_row8 & !tuning.weights_mix != 0 || !(q4 || (four_int8 && row_groups_q8)) || tuning.weights_expand != 0
+            || tuning.weights_mix & 4 != 0 || !cfg.moe.is_some_and(|m| m.num_experts == 256 && m.top_k == 8)) {
+            return Err(HerbertError::Backend("weights.row8 must be a dense subset of weights.mix, with no expansion or extra AB".into()));
+        }
+        if tuning.moe_tilepack != 0 && (tuning.moe_tilepack > 3 || tuning.moe_seg != 1 || tuning.moe_frag != 0
+            || !(2..=3).contains(&tuning.moe_grid) || !q4 || tuning.weights_expand != 0 || !tuning.weights_host_layers.is_empty()
+            || !cfg.moe.is_some_and(|m| m.num_experts == 256 && m.top_k == 8)) {
+            return Err(HerbertError::Backend("moe.tilepack requires compact Q4 experts with weights resident".into()));
+        }
+        if (tuning.moe_combine != 0 || tuning.moe_routewave != 0) && (!crate::core::half16::F16
+            || !matches!(tuning.moe_combine, 0|2|8) || !matches!(tuning.moe_routewave, 0|32|64)
+            || cfg.hidden_size != 2048 || !cfg.moe.is_some_and(|m| m.num_experts == 256 && m.top_k == 8)
+            || (tuning.moe_routewave != 0 && (!gpu.require_subgroup || !(gpu.min_subgroup..=gpu.max_subgroup).contains(&tuning.moe_routewave)))) {
+            return Err(HerbertError::Backend("unsupported Q36 vector combine or routing subgroup".into()));
+        }
+        if tuning.moe_mfrag != 0 && (!matches!(tuning.moe_mfrag, 2|4|12|14)
+            || !matches!(tuning.moe_frag, 11|12|14) || (tuning.moe_mfrag % 10) * (tuning.moe_frag % 10).max(tuning.moe_dfrag) > 8) {
+            return Err(HerbertError::Backend("moe.mfrag requires packed half fragments with M*N <= 8".into()));
+        }
+        if tuning.moe_direct != 0 && (tuning.moe_direct > 3 || !matches!(tuning.moe_mfrag, 2|4)
+            || cfg.hidden_size != 2048 || !cfg.moe.is_some_and(|m| m.inter == 512)
+            || tuning.moe_direct & 2 != 0 && (tuning.moe_frag%2 != 0 || (tuning.moe_cold/10)%2 != 0)) {
+            return Err(HerbertError::Backend("moe.direct needs Q36 adaptive M and even Gate+Up widths for SwiGLU".into()));
+        }
+        if tuning.moe_cold != 0 {
+            let cutoff = tuning.moe_cold / 100 + 1;
+            let widths = [(tuning.moe_cold / 10) % 10, tuning.moe_cold % 10];
+            if !matches!(tuning.moe_mfrag, 2|4) || tuning.moe_cold >= 200
+                || tuning.moe_mfrag <= cutoff || widths == [0,0]
+                || widths.iter().any(|&v| !matches!(v, 0|1|2|4|8) || v * cutoff > 8) {
+                return Err(HerbertError::Backend("moe.cold requires adaptive moe.mfrag and valid short widths".into()));
+            }
+        }
+        if tuning.moe_dfrag != 0 && (tuning.moe_frag == 0 || !matches!(tuning.moe_dfrag, 1|2|4|8)
+            || (tuning.moe_frag>=20 && tuning.moe_dfrag>4)) {
+            return Err(HerbertError::Backend("moe.dfrag requires compatible register-fed experts".into()));
+        }
+        if tuning.moe_frag != 0 && (!matches!(tuning.moe_frag, 1|2|4|8|11|12|14|18|21|22|24|31|32|34)
+            || !(2..=3).contains(&tuning.moe_grid) || tuning.moe_seg != (if tuning.moe_frag >= 20 {1} else {2}) || (!q4 && !striped8) || !crate::core::half16::F16
+            || !gpu.name.contains("780M") || !gpu.name.contains("RADV") || (!tuning.gemm_tuiles.is_empty() && tuning.moe_single == 0)
+            || !cfg.moe.is_some_and(|m| m.num_experts == 256 && m.top_k == 8) || tuning.prefill_block > 8191) {
+            return Err(HerbertError::Backend("moe.frag needs 780M RADV, Qwen3.6 MoE, FP16, Q4, moe.grid=2/3 with moe.seg=2 (f16) or 1 (int8)".into()));
+        }
         let mut qprefill = false;
         if tuning.prefill_block > 1 && fmt != 0 {
             let psg = tuning.prefill_wave(&gpu);
@@ -1530,7 +1762,7 @@ impl Engine {
             for pad in pads {
                 let delta = DeltaShape::from_config(&cfg).padded(pad);
                 let attn = attn.padded(pad);
-                let fits = prefill_shapes(&cfg, attn, delta, has_delta, fmt, tuning.weights_mix).iter().all(|&(k, n, out, f)| bigs.iter().all(|&big| QSpec::of(&tuning, &gpu, psg, f, k, n, big, out).is_some()));
+                let fits = prefill_shapes(&cfg, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8).iter().all(|&(k, n, out, f)| bigs.iter().all(|&big| QSpec::of(&tuning, &gpu, psg, f, k, n, big, out).is_some()));
                 if fits {
                     tuning.proj_pad = pad;
                     qprefill = true;
@@ -1551,7 +1783,7 @@ impl Engine {
             let delta = DeltaShape::from_config(&cfg).padded(tuning.proj_pad);
             let has_delta = (0..cfg.num_layers).any(|l| cfg.is_deltanet_layer(l));
             let mut shapes: Vec<String> = Vec::new();
-            for (k, n, _, _) in prefill_shapes(&cfg, attn, delta, has_delta, fmt, tuning.weights_mix) {
+            for (k, n, _, _) in prefill_shapes(&cfg, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8) {
                 let s = format!("{k}x{n}");
                 if !shapes.contains(&s) {
                     shapes.push(s);
@@ -1632,11 +1864,34 @@ impl Engine {
             }
         }
         let cap = cap;
+        use super::kv8::Layout;
+        let kv_layout = match (tuning.kv_bits,tuning.kv_pair) {
+            (16,0) => Layout::Fp16,
+            (8,0) => Layout::Byte,
+            (8,1) if gpu.float16 => Layout::Pair,
+            _ => return Err(HerbertError::Config("kv.bits=16/8, kv.pair=1 requires KV8 and shaderFloat16".into())),
+        };
+        let compact = kv_layout.compact();
         let mut qsa_layers: HashMap<vk::Buffer, QsaLayer> = HashMap::new();
         let max_range = gpu.props.limits.max_storage_buffer_range as u64;
         let attn = AttnShape::from_config(&c, cap).padded(tuning.proj_pad);
         let delta = DeltaShape::from_config(&c).padded(tuning.proj_pad);
         let has_delta = (0..c.num_layers).any(|l| c.is_deltanet_layer(l));
+
+        if compact {
+            if !crate::core::half16::F16 || c.qwen4.is_none() || attn.head_dim != 256
+                || c.no_rope.contains(&true) || !matches!(tuning.wave, 32 | 64)
+                || !matches!(tuning.prefill_wave(&gpu), 32 | 64)
+                || tuning.sdpa_prefill != 2 || tuning.sdpa_split == 0 || tuning.sdpa_gq == 0
+                || (!asked("sdpa.split=") && !asked("sdpa.gq=") && tuning.auto_decode != 0)
+            {
+                return Err(HerbertError::Config("kv.bits=8 requires Qwen4 FP16 hd256, wave32/64, sdpa.prefill=2, explicit grouped split attention (sdpa.split=8 sdpa.gq=8 on mini)".into()));
+            }
+            if qsa_on && (tuning.qsa_direct == 0 || tuning.qsa_fuse == 0) {
+                return Err(HerbertError::Config("kv.bits=8 past dense positions requires qsa.direct=1 qsa.fuse=1".into()));
+            }
+        }
+        let cache_bytes_for = |width: usize| if compact { width as u64 / 256 * cap as u64 * 272 } else { width as u64 * cap as u64 * 2 };
 
         // ── weights ──
         let packs = tuning.gemm == 0 && tuning.simt == 3 && tuning.gemm_pack != 0 && tuning.prefill_block > 1;
@@ -1670,7 +1925,7 @@ impl Engine {
         // built after the loop (`build_copies`); the 16-bit ones uploaded unless `drop16`, a 16-byte placeholder keying each then.
         let (want_q4, q8_mode) = (tuning.weights_q4 != 0, tuning.weights_q8);
         let mut qmats: Vec<QMat> = Vec::new();
-        let qmat = |name: String, key: Buffer, parts: Vec<(Option<String>, usize)>, n: usize, k: usize| QMat { name, key, parts, n, k, int8: false, only8: false, host: false, pad_unkeyed: false };
+        let qmat = |name: String, key: Buffer, parts: Vec<(Option<String>, usize)>, n: usize, k: usize| QMat { name, key, parts, n, k, int8: false, row8: false, only8: false, host: false, pad_unkeyed: false };
         let embed = if drop16 {
             arena.alloc(&gpu, 16, Place::Device)?
         } else {
@@ -1819,6 +2074,7 @@ impl Engine {
                         n,
                         k: h,
                         int8: true,
+                        row8: false,
                         only8: true,
                         host: false,
                         pad_unkeyed: false,
@@ -1886,7 +2142,10 @@ impl Engine {
                 if packs {
                     pk.push(up(&mut arena, as_bytes(&pf::pack_simt3(&o_host, h, attn.out_width() as usize, bk)))?);
                 }
-                let cache_bytes = (kvw * cap * 2) as u64;
+                let cache_bytes = cache_bytes_for(kvw);
+                if cache_bytes > max_range {
+                    return Err(HerbertError::Config(format!("K/V buffer of {cache_bytes} bytes exceeds maxStorageBufferRange {max_range}")));
+                }
                 let k_cache = arena.alloc(&gpu, cache_bytes, Place::Device)?;
                 let v_cache = arena.alloc(&gpu, cache_bytes, Place::Device)?;
                 // Qwen4's QSA indexer: `index_qk_proj` (its Q4_0 copy keyed), its two norms, the raw keys of the incomplete group
@@ -1994,19 +2253,43 @@ impl Engine {
         // `weights.mix`: the head (the embedding when tied) and the DeltaNet's output projections in int8 per block of 32.
         let head_name = if ck.has("lm_head") { "lm_head" } else { "embed" };
         for m in &mut qmats {
-            m.int8 = m.only8 || want_q4 && ((tuning.weights_mix & 1 != 0 && m.name == head_name) || (tuning.weights_mix & 2 != 0 && m.name.ends_with(".out")));
+            let bit = if four && (m.name.contains("_hyper_connection.") || m.name.starts_with("hc_mixer.")) {
+                128
+            } else if four && m.name=="embed" {
+                256
+            } else if four && m.name.ends_with(".ple.kv") {
+                512
+            } else { match m.name.split_once('.').map(|(_, role)| role) {
+                Some("out") => 2,
+                Some("proj") => 8,
+                Some("qkv") => 16,
+                Some("o") => 32,
+                Some("gate_up" | "down") => 64,
+                _ => 0,
+            }};
+            m.row8 = tuning.weights_row8 & bit != 0;
+            let routed8 = (tuning.weights_ex8 & 1 != 0 && m.name.ends_with(".experts.gate_up")) ||
+                (tuning.weights_ex8 & 2 != 0 && m.name.ends_with(".experts.down"));
+            m.int8 = m.only8 || routed8 || (row_groups_q8 && m.row8) || want_q4 && ((tuning.weights_mix & 1 != 0 && m.name == head_name)
+                || (tuning.weights_mix & 2 != 0 && m.name.ends_with(".out")) || tuning.weights_mix & bit != 0);
         }
         // `weights.plan`: the fewest last layers in the host's memory that let the rest fit the device's budget (VK_EXT_memory_budget):
         // what the process uses already (the 16-bit small tensors, the K/V and the recurrent states), the copies of the other
         // layers and the head, a block's activations and, when some are in the host, the slot their prefill copies go into;
         // 2.5 % of the budget and 256 MiB kept free. A dense layer in the host is read over the bus every token (no cache helps):
         // the fewest is the fastest decode.
+        let packed_expert = |m: &QMat| {
+            (tuning.moe_tilepack & 1 != 0 && m.name.ends_with(".experts.gate_up")) ||
+            (tuning.moe_tilepack & 2 != 0 && m.name.ends_with(".experts.down"))
+        };
         if tuning.weights_plan != 0 && !asked("weights.host_layers=") && want_q4 && tuning.weights_q8 == 0 {
             // `gemm.tuile` with the weights or their scales by tiles: a second copy of the same size (`build_copies`).
-            let tiled = |m: &QMat| !m.int8 && m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && tuning.gemm_tuiles.iter().any(|t| (t.0 as usize, t.1 as usize) == (m.k, m.n) && t.5 & 3 != 0);
+            let tiled = |m: &QMat| packed_expert(m) || !m.int8 && m.n.is_multiple_of(64) && m.k.is_multiple_of(64) && tuning.gemm_tuiles.iter().any(|t| (t.0 as usize, t.1 as usize) == (m.k, m.n) && t.5 & 3 != 0);
             let bytes = |m: &QMat| -> u64 {
                 let nk = (m.n * m.k) as u64;
-                if m.int8 {
+                if m.row8 {
+                    nk.next_multiple_of(256) + m.n as u64 * 8
+                } else if m.int8 {
                     nk.next_multiple_of(256) + nk / 32 * 2
                 } else {
                     ((nk / 2).next_multiple_of(256) + nk / 32 * 2) * if tiled(m) { 2 } else { 1 }
@@ -2043,7 +2326,7 @@ impl Engine {
                 // What the server allocates after the load (`place.lanes`, `place.snapshots`): the other lanes' K/V caches, and
                 // the snapshots of the DeltaNet's states unless they go to the host's memory, first when the layers would not
                 // all fit with them on the device (herbert-cuda-q4's order: a request copies at most one each way).
-                let kv_lane = (0..nl).filter(|&l| !c.is_deltanet_layer(l)).count() as u64 * 2 * (attn.kv_width() as usize * cap * 2) as u64;
+                let kv_lane = (0..nl).filter(|&l| !c.is_deltanet_layer(l)).count() as u64 * 2 * cache_bytes_for(attn.kv_width() as usize);
                 let snap = (0..nl).filter(|&l| c.is_deltanet_layer(l)).count() as u64 * (if delta.short { delta.conv_state_len() as usize * 2 + 16 } else { (delta.conv_dim() * delta.conv) as usize * ACT_BYTES + delta.state_len() as usize * crate::spv::state_bytes() }) as u64;
                 let (lanes_b, snaps_b) = (tuning.place_lanes as u64 * kv_lane, tuning.place_snapshots as u64 * snap);
                 let base = usage + others + acts + budget / 40 + (256 << 20);
@@ -2129,8 +2412,21 @@ impl Engine {
         }
         let host_mats: Vec<(usize, vk::Buffer)> = qmats.iter().filter(|m| m.host).filter_map(|m| Some((m.name.split_once('.')?.0.parse().ok()?, m.key.buf))).collect();
         let host_mats_any = !host_mats.is_empty();
-        let tuile_shapes: Vec<(usize, usize)> = tuning.gemm_tuiles.iter().filter(|t| t.5 & 3 != 0).map(|t| (t.0 as usize, t.1 as usize)).collect();
-        let (w4, w8, w4t) = build_copies(&mut arena, &gpu, &ck, &qmats, want_q4, q8_mode, if !want_q4 { None } else if qsa_on || mtp_on { q4_cache_file(model_dir, o, &format!("qwen35_q4_0_v1{}{}.hvkq4", if qsa_on { ".qsa" } else { "" }, if mtp_on { ".mtp" } else { "" })) } else { q4_cache_path(model_dir, o) }, &tuile_shapes)?;
+        let mut tuile_shapes: Vec<(usize, usize)> = tuning.gemm_tuiles.iter().filter(|t| t.5 & 3 != 0).map(|t| (t.0 as usize, t.1 as usize)).collect();
+        if tuning.moe_tilepack != 0 {
+            if host_mats_any { return Err(HerbertError::Backend("moe.tilepack cannot use host weights".into())); }
+            for m in qmats.iter().filter(|m| packed_expert(m)) {
+                if !tuile_shapes.contains(&(m.k,m.n)) { tuile_shapes.push((m.k,m.n)); }
+            }
+        }
+        let mut expanded=HashMap::new();
+        if tuning.weights_expand != 0 && (tuning.gemm==0 || !want_q4 || q8_mode!=0 || c.qwen4.is_some() || !c.moe.is_some_and(|m|m.num_experts==256 && m.top_k==8)
+            || !crate::core::half16::F16 || host_mats_any || (tuning.moe_frag%20>=10 && tuning.moe_single==0)) {
+            return Err(HerbertError::Backend("weights.expand requires Qwen3.6 Q4 or mixed with resident experts and a single expert layout".into()));
+        }
+        let (w4, w8, w4t) = build_copies(&mut arena, &gpu, &ck, &qmats, want_q4, q8_mode, if !want_q4 { None } else if qsa_on || mtp_on { q4_cache_file(model_dir, o, &format!("qwen35_q4_0_v1{}{}.hvkq4", if qsa_on { ".qsa" } else { "" }, if mtp_on { ".mtp" } else { "" })) } else { q4_cache_path(model_dir, o) }, &tuile_shapes, tuning.moe_frag, tuning.weights_refine != 0, tuning.moe_single != 0, tuning.weights_expand, &mut expanded)?;
+        if !expanded.is_empty() {eprintln!("[q36] {} projections reconstructed from quantized blocks, {} MiB", expanded.len(), expanded.values().map(|b|b.size).sum::<u64>()>>20);}
+        let mixed_rows = qmats.iter().filter(|m| m.row8).map(|m| m.key.buf).collect();
         let mixed: std::collections::HashSet<vk::Buffer> = qmats.iter().filter(|m| m.int8).map(|m| m.key.buf).collect();
         drop(qmats);
         drop(ck);
@@ -2165,7 +2461,7 @@ impl Engine {
             (arena.alloc(&gpu, 16, Place::Device)?, arena.alloc(&gpu, 16, Place::Device)?)
         };
         let load_seconds = started.elapsed().as_secs_f64();
-        let w = Weights { embed, lm_head, final_norm, cos, sin, cos_l, sin_l, layers, q4: w4, q8: w8, q4t: w4t, mixed, hc_mixer };
+        let w = Weights { embed, lm_head, final_norm, cos, sin, cos_l, sin_l, layers, q4: w4, q8: w8, q4t: w4t, expanded, mixed, mixed_rows, hc_mixer };
         let has_ab = w.layers.iter().any(|l| matches!(l.mixer, Mixer::Delta { ab: Some(_), .. }));
         // The decode's `a`·`b` matvec writes into `proj` from column `a_at`: a storage buffer offset.
         let ab_align = gpu.props.limits.min_storage_buffer_offset_alignment;
@@ -2185,7 +2481,7 @@ impl Engine {
         // with 24: 428 ms a step, ±0.5 % across the candidates, 57 s to measure).
         let autotuned = tuning.auto_decode != 0 && tuning.sdpa_split > 0 && !asked("sdpa.split=") && !asked("sdpa.gq=") && !o.profile && !host_mats_any;
         let splits = if autotuned { tuning.sdpa_split.max(64) } else { tuning.sdpa_split.max(1) } as usize;
-        let qk_max = prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix).iter().map(|&(k, _, _, _)| k as usize).max().unwrap_or(h);
+        let qk_max = prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8).iter().map(|&(k, _, _, _)| k as usize).max().unwrap_or(h);
         let arg_groups = kn::argmax_groups(vocab as u32);
         let a = Acts {
             state: dev(&mut arena, 16)?,
@@ -2251,7 +2547,13 @@ impl Engine {
                     Some(MoeActs {
                         scores: dev(&mut arena, rows * e * 2)?,
                         route: dev(&mut arena, rows * 2 * kk * 4)?,
-                        lists: dev(&mut arena, if rows > 1 { (e + e * rows) * 4 } else { 16 })?,
+                        // Diagnostic only. Distinct slices retain exact routing counts until the fence.
+                        lists: dev(&mut arena, if rows > 1 {
+                            (e + e * rows) * 4 * if (std::env::var_os("Q36_ROUTES").is_some() || (o.profile && std::env::var_os("Q4_ROUTES_IN_PROFILE").is_some())) && e == 256 { c.num_layers } else { 1 }
+                        } else { 16 })?,
+                        decode_h: if tuning.moe_decode != 0 && tuning.q4_edswiglu != 0 {
+                            Some(dev(&mut arena, kk * mi * 2)?)
+                        } else { None },
                         egu: dev(&mut arena, rows * kk * 2 * mi * 2)?,
                         ey: dev(&mut arena, rows * kk * h * 2)?,
                         esum: dev(&mut arena, rows * h * 2)?,
@@ -2259,7 +2561,9 @@ impl Engine {
                         seg: if rows > 1 && tuning.moe_seg != 0 && c.moe_lfm.is_none() {
                             let n = rows * kk;
                             Some(SegActs {
-                                segs: dev(&mut arena, 2 * e * 4)?,
+                                // Up to one tile per pair plus one prefix per expert. An extra
+                                // sentinel keeps binary prefix search in bounds.
+                                segs: dev(&mut arena, if tuning.moe_grid == 0 { 2*e*4 } else { (3*e+2*n+1)*4 })?,
                                 pos: dev(&mut arena, n * 4)?,
                                 xp: dev(&mut arena, n * h * 2)?,
                                 hp: dev(&mut arena, n * mi * 2)?,
@@ -2323,9 +2627,11 @@ impl Engine {
         let qmode = if !w.q4.is_empty() { 3 + tuning.weights_q4cvt.min(2) } else if !w.q8.is_empty() { tuning.weights_q8 } else { 0 };
         let qrows = if qmode >= 3 { tuning.matvec_rows_q4 } else { mr };
         // `weights.mix`: the head (and the embedding when tied) and the DeltaNet's output in int8 per block (mode 1).
-        let mode_of = |b: Buffer| if w.mixed.contains(&b.buf) { 1 } else { qmode };
+        let mode_of = |b: Buffer| if w.mixed_rows.contains(&b.buf) { 2 } else if w.mixed.contains(&b.buf) { 1 } else { qmode };
         let dn_out = w.layers.iter().find_map(|l| if let Mixer::Delta { out, .. } = l.mixer { Some(out) } else { None });
         let (head_mode, embed_mode, out_mode) = (mode_of(w.lm_head), mode_of(w.embed), dn_out.map_or(qmode, mode_of));
+        let expert_mode = |bit: u32| if tuning.weights_ex8 & bit != 0 { 1 } else { qmode };
+        let dense_mode = |bit: u32| if tuning.weights_row8 & bit != 0 { 2 } else if tuning.weights_mix & bit != 0 { 1 } else { qmode };
         let mvm = |k: u32, n: u32, out: Out, pre: kn::Pre, mode: u32| match (mode, pre) {
             (0, kn::Pre::Plain) => kn::matvec_ro(k, n, out, mw, mr, ro),
             (0, pre) => kn::matvec_pre_ro(k, n, out, mw, mr, pre, ro),
@@ -2342,11 +2648,11 @@ impl Engine {
         let kd = DecodeKernels {
             embed: pipes.get(if drop16 { kn::embed_q(h32, sg, embed_mode) } else { kn::embed(h32, sg) })?,
             norm: pipes.get(kn::rmsnorm(h32, c.rms_norm_eps, plus_one, sg))?,
-            gate_up: pipes.get(mv(h32, 2 * i32_, Out::Bf16))?,
+            gate_up: pipes.get(mvm(h32, 2 * i32_, Out::Bf16, kn::Pre::Plain, dense_mode(64)))?,
             swiglu: pipes.get(kn::swiglu(i32_, sg))?,
-            down: pipes.get(mv(i32_, h32, Out::Residual))?,
-            qkv: pipes.get(mv(h32, attn.qkv_width(), Out::Bf16))?,
-            rope: pipes.get(kn::qk_rope_append(attn, sg))?,
+            down: pipes.get(mvm(i32_, h32, Out::Residual, kn::Pre::Plain, dense_mode(64)))?,
+            qkv: pipes.get(mvm(h32, attn.qkv_width(), Out::Bf16, kn::Pre::Plain, dense_mode(16)))?,
+            rope: pipes.get(kn::qk_rope_append_format(attn, sg, kv_layout))?,
             rope_nope: if c.no_rope.contains(&true) { Some(pipes.get(kn::qk_rope_append(AttnShape { rotary: 0, ..attn }, sg))?) } else { None },
             sdpa: {
                 if tuning.sdpa_split > 0 && tuning.sdpa_gq > 0 {
@@ -2355,17 +2661,20 @@ impl Engine {
                         return Err(HerbertError::Config(format!("--tune sdpa.gq={}: must divide the {group} query heads of a KV head (head width {} on subgroup {sg})", tuning.sdpa_gq, attn.head_dim)));
                     }
                 }
-                let (p, cmb) = decode_sdpa(attn, sg, tuning.sdpa_split, tuning.sdpa_gq);
+                let (p, cmb) = if compact {
+                    (rk::sdpa_split_sel_format(attn.heads, attn.kv_heads, attn.head_dim, attn.capacity, attn.window, tuning.sdpa_split, tuning.sdpa_gq, attn.q_stride(), attn.scale, None, None, sg, kv_layout),
+                     Some(kn::sdpa_combine(attn, sg, tuning.sdpa_split)))
+                } else { decode_sdpa(attn, sg, tuning.sdpa_split, tuning.sdpa_gq) };
                 (pipes.get(p)?, match cmb { Some(e) => Some(pipes.get(e)?), None => None })
             },
-            o: pipes.get(mv(attn.out_width(), h32, Out::Residual))?,
+            o: pipes.get(mvm(attn.out_width(), h32, Out::Residual, kn::Pre::Plain, dense_mode(32)))?,
             // LFM2's short conv: the projection, the conv (`sconv_step`, in the four middle places), `out_proj`.
             delta: if has_delta && c.short_conv {
                 let sc = pipes.get(kn::sconv_step(delta.value(), delta.conv, sg))?;
-                Some([pipes.get(mv(h32, delta.proj_width(), ACT_OUT))?, sc, sc, sc, sc, pipes.get(mvm(delta.value(), h32, Out::Residual, kn::Pre::Plain, out_mode))?])
+                Some([pipes.get(mvm(h32, delta.proj_width(), ACT_OUT, kn::Pre::Plain, dense_mode(8)))?, sc, sc, sc, sc, pipes.get(mvm(delta.value(), h32, Out::Residual, kn::Pre::Plain, out_mode))?])
             } else if has_delta {
                 Some([
-                    pipes.get(mv(h32, delta.proj_width(), ACT_OUT))?,
+                    pipes.get(mvm(h32, delta.proj_width(), ACT_OUT, kn::Pre::Plain, dense_mode(8)))?,
                     pipes.get(if c.mamba { kn::mb_conv(delta, sg) } else { kn::dn_conv(delta, sg) })?,
                     pipes.get(if c.mamba { kn::mb_gates(delta, sg) } else { kn::dn_l2_gates(delta, sg) })?,
                     if c.mamba {
@@ -2387,10 +2696,10 @@ impl Engine {
             fused_norm: if tuning.fuse_norm != 0 {
                 let pre = kn::Pre::Norm { eps: c.rms_norm_eps, plus_one };
                 Some(FusedNorm {
-                    qkv: pipes.get(mvp(h32, attn.qkv_width(), Out::Bf16, pre))?,
-                    proj: if has_delta { Some(pipes.get(mvp(h32, delta.proj_width(), ACT_OUT, pre))?) } else { None },
+                    qkv: pipes.get(mvm(h32, attn.qkv_width(), Out::Bf16, pre, dense_mode(16)))?,
+                    proj: if has_delta { Some(pipes.get(mvm(h32, delta.proj_width(), ACT_OUT, pre, dense_mode(8)))?) } else { None },
                     ab: if has_ab { Some(pipes.get(mvm(h32, 2 * delta.v_heads, ACT_OUT, pre, 1))?) } else { None },
-                    gate_up: pipes.get(mvp(h32, 2 * i32_, Out::Bf16, pre))?,
+                    gate_up: pipes.get(mvm(h32, 2 * i32_, Out::Bf16, pre, dense_mode(64)))?,
                     head: pipes.get(mvm(h32, vocab as u32, Out::Bf16, pre, head_mode))?,
                 })
             } else {
@@ -2436,16 +2745,16 @@ impl Engine {
                     let (hc, lr) = (q.hc as u32, q.lowrank as u32);
                     let (hh, eps) = (hc * h32, c.rms_norm_eps);
                     Some(super::qwen4::Kernels4 {
-                        pre_init: pipes.get(q4k::hc_pre(hc, h32, lr, eps, q4k::HcIn::Init, true, sg))?,
-                        pre_inj: pipes.get(q4k::hc_pre(hc, h32, lr, eps, q4k::HcIn::Inject, true, sg))?,
+                        pre_init: pipes.get(q4k::hc_pre_impl(hc, h32, lr, eps, q4k::HcIn::Init, true, sg, None, tuning.q4_hcreg != 0))?,
+                        pre_inj: pipes.get(q4k::hc_pre_impl(hc, h32, lr, eps, q4k::HcIn::Inject, true, sg, None, tuning.q4_hcreg != 0))?,
                         pre_inj_only: pipes.get(q4k::hc_pre(hc, h32, lr, eps, q4k::HcIn::Inject, false, sg))?,
-                        pre_keep: pipes.get(q4k::hc_pre(hc, h32, lr, eps, q4k::HcIn::Keep, true, sg))?,
+                        pre_keep: pipes.get(q4k::hc_pre_impl(hc, h32, lr, eps, q4k::HcIn::Keep, true, sg, None, tuning.q4_hcreg != 0))?,
                         act: pipes.get(q4k::hc_act(hc, lr, sg))?,
                         mix: pipes.get(q4k::hc_mix(hc, h32, sg))?,
-                        mv_dn: pipes.get(mv(hh, lr + hc, Out::Bf16))?,
-                        mv_dn_last: pipes.get(mv(hh, lr, Out::Bf16))?,
-                        mv_up: pipes.get(mv(lr, hh, Out::Bf16))?,
-                        mv_kv: pipes.get(mv(q.ple_dim as u32, hh + h32, Out::Bf16))?,
+                        mv_dn: pipes.get(mvm(hh, lr + hc, Out::Bf16, kn::Pre::Plain, dense_mode(128)))?,
+                        mv_dn_last: pipes.get(mvm(hh, lr, Out::Bf16, kn::Pre::Plain, dense_mode(128)))?,
+                        mv_up: pipes.get(mvm(lr, hh, Out::Bf16, kn::Pre::Plain, dense_mode(128)))?,
+                        mv_kv: pipes.get(mvm(q.ple_dim as u32, hh + h32, Out::Bf16, kn::Pre::Plain, dense_mode(512)))?,
                         ple: pipes.get(q4k::ple_streams(hc, h32, q.ple_conv as u32, q.ngram as u32, eps, sg))?,
                         dn_o: (0, 0),
                         dn_last_o: (0, 0),
@@ -2602,7 +2911,7 @@ impl Engine {
                     let (e, kk, mi) = (mc.num_experts as u32, mc.top_k as u32, mc.inter as u32);
                     let ex = |sxs: u32, sxr: u32| kn::Experts { top_k: kk, sxs, sxr, grouped: None };
                     Some(MoeKernels {
-                        shared_down: pipes.get(mv(i32_, h32, Out::Bf16))?,
+                        shared_down: pipes.get(mvm(i32_, h32, Out::Bf16, kn::Pre::Plain, dense_mode(64)))?,
                         router: pipes.get(kn::matvec_ro(h32, e, Out::Bf16, mw, mr, ro))?,
                         route: pipes.get(match c.moe_lfm {
                             Some(lm) => super::moe_kernels::route_lfm(e, kk, mc.norm_topk_prob, lm.scale, sg),
@@ -2611,8 +2920,8 @@ impl Engine {
                             None => super::moe_kernels::route_qwen(e, kk, mc.norm_topk_prob, sg),
                         })?,
                         gather: None,
-                        gate_up: pipes.get(kn::matvec_experts_q(h32, 2 * mi, Out::Bf16, mw, qrows, kn::Pre::Plain, ro, qmode, ex(0, h32)))?,
-                        down: pipes.get(kn::matvec_experts_q(mi, h32, Out::Bf16, mw, qrows, kn::Pre::SwiGlu, ro, qmode, ex(2 * mi, kk * 2 * mi)))?,
+                        gate_up: pipes.get(kn::matvec_experts_q(h32, 2 * mi, Out::Bf16, mw, qrows, kn::Pre::Plain, ro, expert_mode(1), ex(0, h32)))?,
+                        down: pipes.get(kn::matvec_experts_q(mi, h32, Out::Bf16, mw, qrows, kn::Pre::SwiGlu, ro, expert_mode(2), ex(2 * mi, kk * 2 * mi)))?,
                         combine: pipes.get(super::moe_kernels::combine(h32, kk, sg))?,
                         out: pipes.get(if c.moe_lfm.is_some() { super::moe_kernels::lfm_out(h32, sg) } else { super::moe_kernels::qwen_out(h32, sg) })?,
                         opt: {
@@ -2622,27 +2931,34 @@ impl Engine {
                             let eu = if t.q4_eusplit > 1 { kn::MvOpt { ksplit: t.q4_eusplit, exact: true, ..eu } } else { eu };
                             let sd_pre = if t.q4_sdfuse != 0 { kn::Pre::SwiGlu } else { kn::Pre::Plain };
                             let edr = if t.q4_edrows > 0 { t.q4_edrows } else { qrows };
-                            if c.qwen4.is_some() && qmode >= 3 && ((eu, ed, sd) != (kn::MvOpt::default(), kn::MvOpt::default(), kn::MvOpt::default()) || t.q4_sdfuse != 0 || t.q4_edswiglu != 0) {
+                            if t.moe_single != 0 {
+                                let pairs = t.moe_frag < 20;
                                 Some([
-                                    (pipes.get(kn::matvec_experts_q_opt(h32, 2 * mi, Out::Bf16, mw, qrows, kn::Pre::Plain, ro, qmode, ex(0, h32), eu))?, kn::matvec_groups_opt(2 * mi, mw, qrows, eu)),
+                                    (pipes.get(super::q36_wmma::decode_layout(h32, 2 * mi, t.moe_wave, false, pairs, t.moe_single, t.weights_ex8 & 1 != 0))?, 2*mi/16),
+                                    (pipes.get(super::q36_wmma::decode_layout(mi, h32, t.moe_wave, true, pairs, t.moe_single, t.weights_ex8 & 2 != 0))?, h32/16),
+                                    (pipes.get(kn::matvec_pre_q_opt(i32_, h32, Out::Bf16, mw, qrows, sd_pre, ro, dense_mode(64), sd))?, kn::matvec_groups_opt(h32, mw, qrows, sd)),
+                                ])
+                            } else if (c.qwen4.is_some() || tuning.moe_decode != 0) && (qmode >= 3 || four_int8) && ((eu, ed, sd) != (kn::MvOpt::default(), kn::MvOpt::default(), kn::MvOpt::default()) || t.q4_sdfuse != 0 || t.q4_edswiglu != 0) {
+                                Some([
+                                    (pipes.get(kn::matvec_experts_q_opt(h32, 2 * mi, Out::Bf16, mw, qrows, kn::Pre::Plain, ro, expert_mode(1), ex(0, h32), eu))?, kn::matvec_groups_opt(2 * mi, mw, qrows, eu)),
                                     (
                                         pipes.get(if t.q4_edswiglu != 0 {
-                                            kn::matvec_experts_q_opt(mi, h32, Out::Bf16, mw, edr, kn::Pre::Plain, ro, qmode, ex(mi, kk * mi), ed)
+                                            kn::matvec_experts_q_opt(mi, h32, Out::Bf16, mw, edr, kn::Pre::Plain, ro, expert_mode(2), ex(mi, kk * mi), ed)
                                         } else {
-                                            kn::matvec_experts_q_opt(mi, h32, Out::Bf16, mw, qrows, kn::Pre::SwiGlu, ro, qmode, ex(2 * mi, kk * 2 * mi), ed)
+                                            kn::matvec_experts_q_opt(mi, h32, Out::Bf16, mw, qrows, kn::Pre::SwiGlu, ro, expert_mode(2), ex(2 * mi, kk * 2 * mi), ed)
                                         })?,
                                         kn::matvec_groups_opt(h32, mw, if t.q4_edswiglu != 0 { edr } else { qrows }, ed),
                                     ),
-                                    (pipes.get(kn::matvec_pre_q_opt(i32_, h32, Out::Bf16, mw, qrows, sd_pre, ro, qmode, sd))?, kn::matvec_groups_opt(h32, mw, qrows, sd)),
+                                    (pipes.get(kn::matvec_pre_q_opt(i32_, h32, Out::Bf16, mw, qrows, sd_pre, ro, dense_mode(64), sd))?, kn::matvec_groups_opt(h32, mw, qrows, sd)),
                                 ])
                             } else {
                                 None
                             }
                         },
-                        sd_fuse: c.qwen4.is_some() && qmode >= 3 && tuning.q4_sdfuse != 0,
-                        ed_swiglu: if c.qwen4.is_some() && qmode >= 3 && tuning.q4_edswiglu != 0 { Some(pipes.get(super::moe_kernels::swiglu_slots(mi, kk, sg))?) } else { None },
+                        sd_fuse: (c.qwen4.is_some() || tuning.moe_decode != 0) && (qmode >= 3 || four_int8) && tuning.q4_sdfuse != 0,
+                        ed_swiglu: if (c.qwen4.is_some() || tuning.moe_decode != 0) && (qmode >= 3 || four_int8) && tuning.q4_edswiglu != 0 { Some(pipes.get(super::moe_kernels::swiglu_slots(mi, kk, sg))?) } else { None },
                         seg: None,
-                        out_fused: if c.qwen4.is_some() && c.moe_lfm.is_none() && tuning.q4_outfuse > 0 {
+                        out_fused: if (c.qwen4.is_some() || tuning.moe_decode != 0) && c.moe_lfm.is_none() && tuning.q4_outfuse > 0 {
                             Some((pipes.get(super::moe_kernels::qwen_out_combine(h32, kk, tuning.q4_outfuse, sg))?, tuning.q4_outfuse))
                         } else {
                             None
@@ -2686,10 +3002,10 @@ impl Engine {
                 swiglu: pipes.get(pf::swiglu_rows(i32_, psg))?,
                 down: gemm(&mut pipes, i32_, h32, Out::Residual)?,
                 qkv: gemm(&mut pipes, h32, attn.qkv_width(), Out::Bf16)?,
-                rope: pipes.get(pf::qk_rope_append_rows(attn, psg))?,
+                rope: pipes.get(pf::qk_rope_append_rows_seg_format(attn, psg, false, kv_layout))?,
                 rope_nope: if c.no_rope.contains(&true) { Some(pipes.get(pf::qk_rope_append_rows(AttnShape { rotary: 0, ..attn }, psg))?) } else { None },
                 sdpa: if tuning.sdpa_prefill == 2 {
-                    pipes.get(super::fatc::sdpa_tc(attn, super::fatc::wave(&gpu), tuning.sdpa_bk, tuning.sdpa_qt, tuning.sdpa_qreg != 0, crate::spv::COOP_HALF))?
+                    pipes.get(super::fatc::sdpa_tc_seg_format(attn, super::fatc::wave(&gpu), tuning.sdpa_bk, tuning.sdpa_qt, tuning.sdpa_qreg != 0, crate::spv::COOP_HALF, false, kv_layout))?
                 } else if tuning.sdpa_prefill == 1 {
                     pipes.get(pf::sdpa_flash(attn, psg, tuning.sdpa_bq, tuning.sdpa_bk))?
                 } else {
@@ -2742,7 +3058,7 @@ impl Engine {
                             let d = |p: u32| (key / 10u32.pow(p)) % 10;
                             pf::CoopTile { mt, nt, kt, sgm: d(4), sgn: d(3), tm: d(2), tn: d(1), stage: d(0), workgroup: false, tensor: false, direct: false }
                         };
-                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix) {
+                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8) {
                             if f < 3 || v.iter().any(|(s, _)| *s == (kd, nn, out)) {
                                 continue;
                             }
@@ -2776,7 +3092,7 @@ impl Engine {
                         let key = if tuning.gemm_coopq4_tile_small != 0 { tuning.gemm_coopq4_tile_small } else { tuning.gemm_coopq4_tile };
                         let d = |p: u32| (key / 10u32.pow(p)) % 10;
                         let t = pf::CoopTile { mt, nt, kt, sgm: d(4), sgn: d(3), tm: d(2), tn: d(1), stage: d(0), workgroup: false, tensor: false, direct: false };
-                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix) {
+                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8) {
                             if f < 3 || v.iter().any(|(sh, _)| *sh == (kd, nn, out)) || !nn.is_multiple_of(t.block_n()) || !nn.is_multiple_of(8) || !kd.is_multiple_of(s * t.stage * t.kt) {
                                 continue;
                             }
@@ -2788,7 +3104,7 @@ impl Engine {
                     v
                 },
                 split_pk: if qprefill && tuning.gemm_coopq4 != 0 && tuning.gemm_coopq4_split_small >= 2 && tuning.prefill_small_m != 0 {
-                    let nmax = prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix).iter().map(|e| e.1).max().unwrap_or(0) as u64;
+                    let nmax = prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8).iter().map(|e| e.1).max().unwrap_or(0) as u64;
                     let rows_s = (tuning.prefill_small_m as u64).min(rows as u64);
                     Some(arena.alloc(&gpu, (tuning.gemm_coopq4_split_small as u64 * rows_s * nmax * 4).max(16), Place::Device)?)
                 } else {
@@ -2802,7 +3118,7 @@ impl Engine {
                         let key = tuning.gemm_coopq4_tile_small;
                         let d = |p: u32| (key / 10u32.pow(p)) % 10;
                         let t = pf::CoopTile { mt, nt, kt, sgm: d(4), sgn: d(3), tm: d(2), tn: d(1), stage: d(0), workgroup: false, tensor: false, direct: false };
-                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix) {
+                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8) {
                             if f < 3 || v.iter().any(|(s, _)| *s == (kd, nn, out)) || !nn.is_multiple_of(t.block_n()) || !kd.is_multiple_of(t.stage * t.kt) {
                                 continue;
                             }
@@ -2815,7 +3131,7 @@ impl Engine {
                     let mut q = Vec::new();
                     if qprefill {
                         let bigs: &[bool] = if tuning.prefill_block >= 1024 { &[false, true] } else { &[false] };
-                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix) {
+                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8) {
                             for &big in bigs {
                                 let spec = QSpec::of(&tuning, &gpu, psg, f, kd, nn, big, out).expect("checked at load");
                                 let (bm, bn) = spec.tile();
@@ -2828,8 +3144,8 @@ impl Engine {
                 qt: {
                     let mut qt = Vec::new();
                     if qprefill && qmode >= 3 {
-                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix) {
-                            for &(tk, tn, min, key, order, bits) in tuning.gemm_tuiles.iter().filter(|t| (t.0, t.1) == (kd, nn) && f != 1) {
+                        for (kd, nn, out, f) in prefill_shapes(&c, attn, delta, has_delta, fmt, tuning.weights_mix, tuning.weights_row8) {
+                            for &(tk, tn, min, key, order, bits) in tuning.gemm_tuiles.iter().filter(|t| (t.0, t.1) == (kd, nn) && f >= 3) {
                                 let p = crate::vk::gemma::Q4Gemm::tuile(&tuning, &gpu, psg, kd, nn, out, key, order, bits)
                                     .ok_or_else(|| HerbertError::Config(format!("--tune gemm.tuile={tk},{tn},{min},{key},{order},{bits}: the tile does not take the shape")))?;
                                 if bits & 3 != 0 && p.pack_shape() != (64, 2) {
@@ -2869,10 +3185,10 @@ impl Engine {
                         // At the decode's subgroup size: its reductions, its sums. The 16-bit GEMMs only where the quantised ones do not take the mixers' matrices.
                         let g16 = |pipes: &mut Pipes, kd: u32, n: u32| -> Result<usize> { if qprefill { Ok(usize::MAX) } else { gemm(pipes, kd, n, Out::Bf16) } };
                         Some(super::qwen4::Prefill4 {
-                            pre_init: pipes.get(q4k::hc_pre_rows(hc, h32, lr, dr, eps, q4k::HcIn::Init, true, sg))?,
-                            pre_inj: pipes.get(q4k::hc_pre_rows(hc, h32, lr, dr, eps, q4k::HcIn::Inject, true, sg))?,
+                            pre_init: pipes.get(q4k::hc_pre_impl(hc, h32, lr, eps, q4k::HcIn::Init, true, sg, Some(dr), tuning.q4_hcreg != 0))?,
+                            pre_inj: pipes.get(q4k::hc_pre_impl(hc, h32, lr, eps, q4k::HcIn::Inject, true, sg, Some(dr), tuning.q4_hcreg != 0))?,
                             pre_inj_only: pipes.get(q4k::hc_pre_rows(hc, h32, lr, dr, eps, q4k::HcIn::Inject, false, sg))?,
-                            pre_keep: pipes.get(q4k::hc_pre_rows(hc, h32, lr, dr, eps, q4k::HcIn::Keep, true, sg))?,
+                            pre_keep: pipes.get(q4k::hc_pre_impl(hc, h32, lr, eps, q4k::HcIn::Keep, true, sg, Some(dr), tuning.q4_hcreg != 0))?,
                             act: pipes.get(q4k::hc_act_rows(hc, lr, dr, sg))?,
                             mix: pipes.get(q4k::hc_mix_rows(hc, h32, sg))?,
                             ple_gate: pipes.get(q4k::ple_gate_rows(hc, h32, eps, sg))?,
@@ -2929,46 +3245,122 @@ impl Engine {
                             },
                             route: pipes.get(match c.moe_lfm {
                                 Some(lm) => super::moe_kernels::route_lfm(e, kk, mc.norm_topk_prob, lm.scale, psg),
+                                None if tuning.moe_routewave != 0 => super::moe_kernels::route_qwen_sg(e, kk, mc.norm_topk_prob, tuning.moe_routewave),
                                 None if tuning.route_rank != 0 => super::moe_kernels::route_qwen_rank(e, kk, mc.norm_topk_prob, psg),
                                 None => super::moe_kernels::route_qwen(e, kk, mc.norm_topk_prob, psg),
                             })?,
-                            gather: Some(pipes.get(super::moe_kernels::gather(e, kk, st, psg))?),
-                            gate_up: pipes.get(kn::matvec_experts_q(h32, 2 * mi, Out::Bf16, mw, qrows, kn::Pre::Plain, ro, qmode, ex(0, h32)))?,
-                            down: pipes.get(kn::matvec_experts_q(mi, h32, Out::Bf16, mw, qrows, kn::Pre::SwiGlu, ro, qmode, ex(2 * mi, kk * 2 * mi)))?,
+                            gather: Some(pipes.get(if tuning.moe_gather != 0 { super::moe_kernels::gather_parallel(e, kk, st, psg) }
+                                else { super::moe_kernels::gather(e, kk, st, psg) })?),
+                            gate_up: pipes.get(kn::matvec_experts_q(h32, 2 * mi, Out::Bf16, mw, qrows, kn::Pre::Plain, ro, expert_mode(1), ex(0, h32)))?,
+                            down: pipes.get(kn::matvec_experts_q(mi, h32, Out::Bf16, mw, qrows, kn::Pre::SwiGlu, ro, expert_mode(2), ex(2 * mi, kk * 2 * mi)))?,
                             combine: pipes.get(super::moe_kernels::combine(h32, kk, psg))?,
                             out: pipes.get(if c.moe_lfm.is_some() { super::moe_kernels::lfm_out(h32, psg) } else { super::moe_kernels::qwen_out(h32, psg) })?,
                             sd_fuse: false,
                             out_fused: None,
                             ed_swiglu: None,
                             opt: None,
-                            seg: if tuning.moe_seg != 0 && c.moe_lfm.is_none() && qmode >= 3 {
+                            seg: if tuning.moe_seg != 0 && c.moe_lfm.is_none() && (qmode >= 3 || four_int8) {
                                 let m = if tuning.moe_seg_big != 0 { 1024 } else { 64 };
-                                let gu = crate::vk::gemma::Q4Gemm::new_any(&tuning, &gpu, psg, h32, 2 * mi, m, false).map(|g| g.with_seg(e));
-                                let dn = crate::vk::gemma::Q4Gemm::new_any(&tuning, &gpu, psg, mi, h32, m, false).map(|g| g.with_seg(e));
+                                let mut seg_tune = tuning.clone();
+                                if tuning.moe_s8t != 0 {
+                                    seg_tune.gemm_s8_ksmall = tuning.moe_s8t;
+                                    seg_tune.gemm_s8_k = tuning.moe_s8t;
+                                }
+                                if tuning.moe_qax <= 2 { seg_tune.gemm_q4_ax = tuning.moe_qax; }
+                                if tuning.moe_frag >= 20 { seg_tune.gemm_q4_ax = 1; }
+                                let gu = crate::vk::gemma::Q4Gemm::new_any(&seg_tune, &gpu, psg, h32, 2 * mi, m, tuning.weights_ex8 & 1 != 0).map(|g| g.with_seg(e));
+                                let dn = crate::vk::gemma::Q4Gemm::new_any(&seg_tune, &gpu, psg, mi, h32, m, tuning.weights_ex8 & 2 != 0).map(|g| g.with_seg(e));
+                                if (tuning.moe_grid != 0 || tuning.moe_s8t != 0) && (gu.is_none() || dn.is_none()) {
+                                    return Err(HerbertError::Backend("unsupported segmented tile".into()));
+                                }
                                 match (gu, dn) {
                                     (Some(gu), Some(dn)) => {
                                         let (gbm, gbn) = gu.tile();
                                         let (dbm, dbn) = dn.tile();
+                                        let grid = tuning.moe_grid;
+                                        if tuning.moe_pack > 3 || (tuning.moe_pack >= 2 &&
+                                            (seg_tune.gemm_q4_ax != 1 || tuning.moe_seg != 1 || kk < 2 || !h32.is_multiple_of(256) || psg < 32)) {
+                                            return Err(HerbertError::Backend("moe.pack=2/3 requires block32 INT8 experts and two or more slots".into()));
+                                        }
+                                        let compact8 = tuning.moe_seg == 1 && (2..=3).contains(&grid);
+                                        if grid > 3 || (grid != 0 && ((!compact8 && tuning.moe_seg != 2) || (compact8 && dbm != gbm)
+                                            || tuning.moe_seg_tile_small != 0 || !gpu.coopmat_half_tiles.contains(&(16,16,16))
+                                            || (grid == 3 && (kk * st > 65535 || e > psg * psg)))) {
+                                            return Err(HerbertError::Backend("incompatible moe.grid, moe.seg, tile or block".into()));
+                                        }
+                                        if (tuning.moe_tilepack & 1 != 0 && gu.pack_shape() != (64, 2))
+                                            || (tuning.moe_tilepack & 2 != 0 && dn.pack_shape() != (64, 2)) {
+                                            return Err(HerbertError::Backend("moe.tilepack requires 64x64 weight tiles".into()));
+                                        }
+                                        let tile_m = if tuning.moe_frag != 0 { 16 * (tuning.moe_mfrag % 10).max(1) } else if compact8 { gbm } else if grid > 0 {
+                                            16 * (tuning.moe_seg_tile / 10000 % 10) * (tuning.moe_seg_tile / 100 % 10)
+                                        } else { 0 };
+                                        let reg8 = tuning.moe_frag >= 20;
+                                        let tn = tuning.moe_frag % 10;
+                                        let dtn = if tuning.moe_dfrag == 0 { tn } else { tuning.moe_dfrag };
+                                        let packed = tuning.moe_frag >= 30;
+                                        let flow = |kd: u32, nn: u32, tn: u32, split: i32| {
+                                            let source = if kd == h32 && tuning.moe_direct & 1 != 0 { st } else { 0 };
+                                            let fused = kd == h32 && tuning.moe_direct & 2 != 0;
+                                            let wide = tuning.weights_ex8 & (if kd == h32 {1} else {2}) != 0;
+                                            super::q36_wmma::flow_layout(kd,nn,e,tn,tuning.moe_mfrag,split,source,fused,wide)
+                                        };
                                         Some(SegKernels {
-                                            segments: pipes.get(super::moe_kernels::segments(e, st, psg))?,
-                                            pack: pipes.get(super::moe_kernels::pack_rows(h32, kk, psg))?,
+                                            segments: pipes.get(if grid == 3 { super::moe_kernels::segments_scan(e, st, psg, tile_m) }
+                                                else { super::moe_kernels::segments_tiled(e, st, psg, tile_m, grid == 2) })?,
+                                            pack: pipes.get(match tuning.moe_pack {
+                                                1 | 2 => super::moe_kernels::q36_pack_vec(h32, kk, psg, tuning.moe_pack == 2),
+                                                3 => super::moe_kernels::q36_scatter(h32, kk, psg),
+                                                _ => super::moe_kernels::pack_rows(h32, kk, psg),
+                                            })?,
                                             quant_gu: pipes.get(gu.quant())?,
-                                            gemm_gu: pipes.get(gu.gemm())?,
-                                            groups_gu: (2 * mi, gbm, gbn),
+                                            gemm_gu: pipes.get(if reg8 { super::q36_wmma::int8(h32,2*mi,e,tn,packed) } else if tuning.moe_tilepack & 1 != 0 { gu.gemm_compact_tiled(true) } else if compact8 { gu.gemm_compact() } else { gu.gemm() })?,
+                                            groups_gu: if reg8 { (2 * mi,16,16*tn) } else { (2 * mi, gbm, gbn) },
                                             swiglu: pipes.get(super::moe_kernels::swiglu_packed(mi, kk, psg))?,
                                             quant_dn: pipes.get(dn.quant())?,
-                                            gemm_dn: pipes.get(dn.gemm())?,
-                                            groups_dn: (h32, dbm, dbn),
-                                            combine: pipes.get(super::moe_kernels::combine_packed(h32, kk, psg))?,
-                                            coop: if tuning.moe_seg == 2 {
+                                            gemm_dn: pipes.get(if reg8 { super::q36_wmma::int8(mi,h32,e,dtn,packed) } else if tuning.moe_tilepack & 2 != 0 { dn.gemm_compact_tiled(true) } else if compact8 { dn.gemm_compact() } else { dn.gemm() })?,
+                                            groups_dn: if reg8 { (h32,16,16*dtn) } else { (h32, dbm, dbn) },
+                                            combine: pipes.get(if tuning.moe_combine == 0 {
+                                                super::moe_kernels::combine_packed(h32, kk, psg)
+                                            } else {
+                                                super::moe_kernels::q36_combine(h32, kk, psg, tuning.moe_combine)
+                                            })?,
+                                            coop: if reg8 { None } else if tuning.moe_frag != 0 {
+                                                let tn = tuning.moe_frag % 10;
+                                                let g = |pipes: &mut Pipes, kd: u32, nn: u32, tn: u32| -> Result<(usize,u32,u32)> {
+                                                    let cold = if kd == h32 { (tuning.moe_cold / 10) % 10 } else { tuning.moe_cold % 10 };
+                                                    let em = if striped8 || (kd == h32 && tuning.moe_direct != 0) {
+                                                        flow(kd,nn,tn,if cold == 0 { 0 } else { (tuning.moe_cold / 100 + 1) as i32 })
+                                                    } else if cold != 0 {
+                                                        super::q36_wmma::sliced(kd,nn,e,tn,tuning.moe_mfrag,(tuning.moe_cold / 100 + 1) as i32)
+                                                    } else if tuning.moe_mfrag == 0 {
+                                                        super::q36_wmma::experts(kd,nn,e,tn,tuning.moe_frag>=10)
+                                                    } else {
+                                                        super::q36_wmma::tall(kd,nn,e,tn,tuning.moe_mfrag)
+                                                    };
+                                                    Ok((pipes.get(em)?,tile_m,16*tn))
+                                                };
+                                                Some([g(&mut pipes,h32,2*mi,tn)?,g(&mut pipes,mi,h32,dtn)?])
+                                            } else if tuning.moe_seg == 2 {
                                                 let d = |p: u32| (tuning.moe_seg_tile / 10u32.pow(p)) % 10;
                                                 let csg = if gpu.coopmat_half_tiles.contains(&(16, 16, 16)) { 32 } else { 16 };
                                                 let (mt, nt, kt) = if csg == 32 { (16, 16, 16) } else { (8, 16, 16) };
                                                 let t = pf::CoopTile { mt, nt, kt, sgm: d(4), sgn: d(3), tm: d(2), tn: d(1), stage: d(0), workgroup: false, tensor: false, direct: false };
-                                                let g = |pipes: &mut Pipes, kd: u32, nn: u32| -> Result<(usize, u32, u32)> { Ok((pipes.get(pf::gemm_coop_q4(kd, nn, Out::Bf16, csg, t, e, false, tuning.moe_seg_unpack, 1))?, t.block_m(), t.block_n())) };
+                                                let g = |pipes: &mut Pipes, kd: u32, nn: u32| -> Result<(usize, u32, u32)> { Ok((pipes.get(pf::gemm_coop_q4_schedule(kd, nn, Out::Bf16, csg, t, e, false, tuning.moe_seg_unpack, 1, grid != 0, grid >= 2))?, t.block_m(), t.block_n())) };
                                                 Some([g(&mut pipes, h32, 2 * mi)?, g(&mut pipes, mi, h32)?])
                                             } else {
                                                 None
+                                            },
+                                            short: if tuning.moe_cold == 0 { [None; 2] } else {
+                                                let cut = (tuning.moe_cold / 100 + 1) as i32;
+                                                let mut short = [None; 2];
+                                                for (index,kd,nn,width) in [(0,h32,2*mi,(tuning.moe_cold/10)%10),(1,mi,h32,tuning.moe_cold%10)] {
+                                                    if width != 0 {
+                                                        let em = flow(kd,nn,width,-cut);
+                                                        short[index] = Some((pipes.get(em)?,tile_m,16*width));
+                                                    }
+                                                }
+                                                short
                                             },
                                             coop_small: if tuning.moe_seg == 2 && tuning.moe_seg_tile_small != 0 && tuning.prefill_small_m != 0 {
                                                 let d = |p: u32| (tuning.moe_seg_tile_small / 10u32.pow(p)) % 10;
@@ -3009,6 +3401,11 @@ impl Engine {
                 let shape = super::qsa_kernels::QsaShape { nq: q.index_heads as u32, hd: q.index_dim as u32, compress: q.compress as u32, budget: q.budget as u32, rotary: attn.rotary, eps: c.rms_norm_eps };
                 let (iw, seen) = (shape.qk_width(), shape.seen());
                 let groups_max = (cap as u32 / shape.compress).max(1);
+                let packed = tuning.qsa_radix == 1;
+                if tuning.qsa_radix > 1 || (packed && (!matches!(sg, 32 | 64)
+                    || groups_max.div_ceil(1024) * sg > 65535)) {
+                    return Err(HerbertError::Config("qsa.radix=1 needs wave32 or wave64 and at most 65535 groups per wave".into()));
+                }
                 let attn_g = AttnShape { capacity: seen, ..attn };
                 // The gathered rows always on the grouped split kernel (gq ≥ 1): `kn::sdpa_split` (gq 0, NVIDIA's default) gave wrong
                 // logits over them past 2 051 positions (RTX 4080 and the G31 under `sdpa.gq=0`, 2026-12-10; the kernel alone matched
@@ -3039,7 +3436,7 @@ impl Engine {
                     tail: pipes.get(super::qsa_kernels::qsa_tail(shape, sg))?,
                     query: pipes.get(super::qsa_kernels::qsa_query(shape, sg, false))?,
                     score: pipes.get(super::qsa_kernels::qsa_score(shape, sg, None))?,
-                    select: pipes.get(super::qsa_kernels::qsa_select(shape, sg, None))?,
+                    select: pipes.get(super::qsa_kernels::select_radix(shape, sg, None, packed))?,
                     gather: pipes.get(super::qsa_kernels::qsa_gather(attn.kv_heads, attn.head_dim, cap as u32, seen, sg, false))?,
                     batch: {
                         let rb = tuning.qsa_batch.max(1);
@@ -3048,7 +3445,7 @@ impl Engine {
                             rows: rb,
                             query: pipes.get(super::qsa_kernels::qsa_query(shape, sg, true))?,
                             score: pipes.get(super::qsa_kernels::qsa_score(shape, sg, Some(groups_max)))?,
-                            select: pipes.get(super::qsa_kernels::qsa_select(shape, sg, Some(groups_max)))?,
+                            select: pipes.get(super::qsa_kernels::select_radix(shape, sg, Some(groups_max), packed))?,
                             gather: pipes.get(super::qsa_kernels::qsa_gather(attn.kv_heads, attn.head_dim, cap as u32, seen, sg, true))?,
                             iq: dev(&mut arena, rb as usize * (shape.nq * shape.hd) as usize * 4)?,
                             // For the most slices the decode attention may take (`auto.decode` tries up to 64).
@@ -3065,7 +3462,7 @@ impl Engine {
                                 let direct = (tuning.qsa_direct != 0).then_some(cap as u32);
                                 let rows = rk::SplitRows { q_row: attn.qkv_width() };
                                 let fgq = if tuning.qsa_gq > 0 { tuning.qsa_gq } else { tuning.sdpa_gq };
-                                let p = pipes.get(rk::sdpa_split_sel(attn.heads, attn.kv_heads, attn.head_dim, seen, attn.window, tuning.sdpa_split, fgq, attn.q_stride(), attn.scale, direct, Some(rows), sg))?;
+                                let p = pipes.get(rk::sdpa_split_sel_format(attn.heads, attn.kv_heads, attn.head_dim, seen, attn.window, tuning.sdpa_split, fgq, attn.q_stride(), attn.scale, direct, Some(rows), sg, kv_layout))?;
                                 let c = pipes.get(kn::sdpa_combine_rows(attn_g, sg, tuning.sdpa_split, Some(rk::CombineRows { qkv_row: attn.qkv_width(), out_row: attn.out_width() })))?;
                                 Some((p, c))
                             } else {
@@ -3076,7 +3473,7 @@ impl Engine {
                     },
                     sdpa: (pipes.get(sp)?, sc.map(|e| pipes.get(e)).transpose()?),
                     sdpa_sel: if tuning.qsa_direct != 0 && tuning.sdpa_split > 0 && tuning.sdpa_gq > 0 {
-                        Some(pipes.get(rk::sdpa_split_sel(attn.heads, attn.kv_heads, attn.head_dim, seen, attn.window, tuning.sdpa_split, tuning.sdpa_gq, attn.q_stride(), attn.scale, Some(cap as u32), None, sg))?)
+                        Some(pipes.get(rk::sdpa_split_sel_format(attn.heads, attn.kv_heads, attn.head_dim, seen, attn.window, tuning.sdpa_split, tuning.sdpa_gq, attn.q_stride(), attn.scale, Some(cap as u32), None, sg, kv_layout))?)
                     } else {
                         None
                     },
@@ -3261,6 +3658,8 @@ impl Engine {
         engine.mount_seconds = mounted.elapsed().as_secs_f64();
         eprintln!("[vulkan] step of {} operations recorded{}", ops.len(), if o.profile { ", timed per operation" } else { "" });
         eprintln!("[memory] loaded: usage / budget {}", engine.gpu.budget_line());
+        let (main_bytes, draft_bytes) = engine.kv_storage_bytes();
+        eprintln!("[kv] bits={} capacity={} main={} draft={} bytes per lane (main only per token={})", engine.tuning.kv_bits, cap, main_bytes, draft_bytes, main_bytes / cap.max(1) as u64);
         if autotuned {
             engine.autotune_decode()?;
         }
@@ -3282,7 +3681,7 @@ impl Engine {
     fn copy_of(&self, weight: Buffer) -> Option<(u32, Buffer, u64)> {
         if self.w.mixed.contains(&weight.buf) {
             let &(qb, so) = self.w.q8.get(&weight.buf).expect("the int8 copy of a mixed matrix");
-            return Some((1, qb, so));
+            return Some((if self.w.mixed_rows.contains(&weight.buf) { 2 } else { 1 }, qb, so));
         }
         let copies = match self.qmode {
             0 => return None,
@@ -3330,7 +3729,10 @@ impl Engine {
         let mut ops = vec![Op::CopyIn { tokens: 0 }];
         // `d(SPLIT, ..)`: a segment of the streamed decode ends (`weights.stream`).
         const SPLIT: usize = usize::MAX;
-        let mut d = |pipe: usize, ranges: Vec<Range>, groups: u32| ops.push(if pipe == SPLIT { Op::Split } else { Op::Dispatch { pipe, ranges, groups } });
+        const FREE: usize = 1 << 40;
+        let mut d = |pipe: usize, ranges: Vec<Range>, groups: u32| ops.push(if pipe == SPLIT { Op::Split }
+            else if pipe & FREE != 0 { Op::Free { pipe: pipe & !FREE, ranges, groups } }
+            else { Op::Dispatch { pipe, ranges, groups } });
         if self.embed_q {
             let (_, qb, so) = self.copy_of(w.embed).expect("the embedding's copy");
             d(k.embed, vec![r(a.state), Range::part(qb, 0, so), r(a.x), Range::part(qb, so, qb.size - so)], h32.div_ceil(256));
@@ -3467,6 +3869,50 @@ impl Engine {
             if let (Some(m), Some(km), Some(am), Some(mc)) = (l.moe, k.moe.as_ref(), a.moe.as_ref(), self.config.moe) {
                 let (e, kk, mi) = (mc.num_experts as u32, mc.top_k as u32, mc.inter as u32);
                 d(k.norm, vec![r(a.x), r(l.post_norm), r(a.xn)], 1);
+                if self.tuning.moe_decode != 0 {
+                    let [(up, ug), (down, dg), (shared, sg)] = km.opt.unwrap_or([
+                        (km.gate_up, mvg(2 * mi)), (km.down, mvg(h32)), (km.shared_down, mvg(h32))
+                    ]);
+                    let mut gu = self.mvb(m.gate_up, &[r(a.xn), r(am.egu)]);
+                    gu.push(r(am.route));
+                    let sh = if km.sd_fuse { a.gu } else { a.h };
+                    let route_groups = kn::matvec_groups(e, mw, self.tuning.matvec_rows);
+                    if self.tuning.q4_overlap != 0 && self.stream.is_none() {
+                        // Each pair writes different buffers. The second dispatch closes the pair with a barrier.
+                        d(km.router | FREE, vec![r(m.router), r(a.xn), r(am.scores)], route_groups);
+                        d(k.gate_up, self.mvb(l.gate_up, &[r(a.xn), r(a.gu)]), mvg(2 * i32_));
+                        if km.sd_fuse {
+                            d(km.route, vec![r(am.scores), r(am.route)], 1);
+                        } else {
+                            d(km.route | FREE, vec![r(am.scores), r(am.route)], 1);
+                            d(k.swiglu, vec![r(a.gu), r(a.h)], i32_.div_ceil(256));
+                        }
+                        d(up | FREE, gu, kk * ug);
+                        d(shared, self.mvb(l.down, &[r(sh), r(am.sout)]), sg);
+                    } else {
+                        d(k.gate_up, self.mvb(l.gate_up, &[r(a.xn), r(a.gu)]), mvg(2 * i32_));
+                        if !km.sd_fuse { d(k.swiglu, vec![r(a.gu), r(a.h)], i32_.div_ceil(256)); }
+                        d(shared, self.mvb(l.down, &[r(sh), r(am.sout)]), sg);
+                        d(km.router, vec![r(m.router), r(a.xn), r(am.scores)], route_groups);
+                        d(km.route, vec![r(am.scores), r(am.route)], 1);
+                        d(up, gu, kk * ug);
+                    }
+                    let h = if let Some(p) = km.ed_swiglu {
+                        let tmp = am.decode_h.expect("one vector per routed expert");
+                        d(p, vec![r(am.egu), r(tmp)], (kk * mi).div_ceil(256));
+                        tmp
+                    } else { am.egu };
+                    let mut dn = self.mvb(m.down, &[r(h), r(am.ey)]);
+                    dn.push(r(am.route));
+                    d(down, dn, kk * dg);
+                    if let Some((pipe, parts)) = km.out_fused {
+                        d(pipe, vec![r(a.xn), r(m.shared_gate), r(am.ey), r(am.route), r(am.sout), r(a.x)], parts);
+                    } else {
+                        d(km.combine, vec![r(am.ey), r(am.route), r(am.esum)], h32.div_ceil(256));
+                        d(km.out, vec![r(a.xn), r(m.shared_gate), r(am.esum), r(am.sout), r(a.x)], 1);
+                    }
+                    continue;
+                }
                 // `lfm2_moe`: no shared expert; the route reads the bias per expert.
                 if m.expert_bias.is_none() {
                     d(k.gate_up, self.mvb(l.gate_up, &[r(a.xn), r(a.gu)]), mvg(2 * i32_));
@@ -3946,6 +4392,9 @@ impl Engine {
                     .map(|row| (mvp, self.mvb(wt, &[Range::part(x, row * kdim as u64 * 2, kdim as u64 * 2), Range::part(y, row * n as u64 * ob, n as u64 * ob)]), kn::matvec_groups(rows_out, mw, self.qrows)))
                     .collect();
             }
+            if let Some(&reconstructed) = self.w.expanded.get(&wt.buf) {
+                return vec![(pipe,gr(kdim,n,a.state,reconstructed,x,y),gg(kdim,n))];
+            }
             let copy = self.copy_of(wt);
             // P1: a block of at most `prefill.smallm` rows on the small tile (`gemm.coopq4ts`) when it takes the shape.
             let small = self.tuning.prefill_small_m != 0 && m <= self.tuning.prefill_small_m;
@@ -4085,6 +4534,8 @@ impl Engine {
             Some((_, _, a4)) => (a4.y1, a.x),
             None => (a.x, a.x),
         };
+        let inspect = q4.is_some() && self.pos == 0 && m == 256 && !mtp_mode
+            && std::env::var_os("Q4_LAYER_DIR").is_some();
         let layers: Vec<&Layer> = if mtp_mode { vec![&self.mtp_w.as_ref().expect("mtp").layer] } else { w.layers.iter().collect() };
         for (li, l) in layers.into_iter().enumerate() {
             if split > 0 && li > 0 && li % split == 0 {
@@ -4101,6 +4552,7 @@ impl Engine {
                     Some(pw) => {
                         // The update alone (`pre_init` norms too, harmlessly), the PLE, the norm.
                         d(if li == 0 { p4.pre_init } else { p4.pre_inj_only }, pre(lq.attn.norm), m * hc);
+                        if inspect && li > 0 { d(SPLIT, Vec::new(), 0); }
                         for (p, rr, g) in proj(p4.gemm_kv, q.ple_dim as u32, hh + h32, Out::Bf16, pw.kv, pw.kv, a4.ple_e, a4.kv) {
                             d(p, rr, g);
                         }
@@ -4114,6 +4566,7 @@ impl Engine {
                     }
                     None => d(if li == 0 { p4.pre_init } else { p4.pre_inj }, pre(lq.attn.norm), m * hc),
                 }
+                if inspect && li > 0 && lq.ple.is_none() { d(SPLIT, Vec::new(), 0); }
                 q4_tail(&mut d, &lq.attn);
             } else {
                 d(kp.norm, vec![r(a.x), r(l.input_norm), r(a.xn)], m);
@@ -4361,38 +4814,80 @@ impl Engine {
                     Some(b) => d(km.route, vec![r(am.scores), r(b), r(am.route)], m),
                     None => d(km.route, vec![r(am.scores), r(am.route)], m),
                 }
-                d(km.gather.expect("the prefill's gather"), vec![r(a.state), r(am.route), r(am.lists)], 1);
+                let size = (1 + self.tuning.prefill_block as u64) * e as u64 * 4;
+                let list_slice = if e == 256 && am.lists.size >= size * self.config.num_layers as u64 {
+                    Range::part(am.lists, li as u64 * size, size)
+                } else { r(am.lists) };
+                d(km.gather.expect("the prefill's gather"), vec![r(a.state), r(am.route), list_slice], if self.tuning.moe_gather == 0 { 1 } else { e });
                 if let (Some(sk), Some(sa), false) = (km.seg, am.seg, rowmv) {
                     // The grouped int8 GEMM over the experts' segments (`moe.seg`, Gemma's batch form).
                     let kk = mc.top_k as u32;
                     let mk = m * kk;
                     let (_, gqb, gso) = self.copy_of(mo.gate_up).expect("the experts' Q4_0 copy");
                     let (_, dqb, dso) = self.copy_of(mo.down).expect("the experts' Q4_0 copy");
-                    d(sk.segments, vec![r(am.lists), r(sa.segs), r(sa.pos)], 1);
-                    d(sk.pack, vec![r(a.xn), r(sa.pos), r(sa.xp)], mk);
+                    let ((gqb,gso),(dqb,dso)) = if self.tuning.moe_frag % 20 >= 10 {
+                        (self.w.q4t[&mo.gate_up.buf],self.w.q4t[&mo.down.buf])
+                    } else { ((gqb,gso),(dqb,dso)) };
+                    let (gqb,gso) = if self.tuning.moe_tilepack & 1 != 0 { self.w.q4t[&mo.gate_up.buf] } else { (gqb,gso) };
+                    let (dqb,dso) = if self.tuning.moe_tilepack & 2 != 0 { self.w.q4t[&mo.down.buf] } else { (dqb,dso) };
+                    d(sk.segments, vec![list_slice, r(sa.segs), r(sa.pos)], 1);
+                    let indirect = self.tuning.moe_direct & 1 != 0;
+                    let fused = self.tuning.moe_direct & 2 != 0;
+                    match self.tuning.moe_pack {
+                        _ if indirect => {},
+                        2 => {
+                            // The old packed FP16 scratch holds the token-major bytes
+                            // and the chunked scales, in disjoint aligned ranges.
+                            let split = sa.xp.size / 2;
+                            let bytes = Range::part(sa.xp, 0, split);
+                            let scales = Range::part(sa.xp, split, split);
+                            d(sk.quant_gu, vec![r(a.xn), bytes, scales], m);
+                            d(sk.pack, vec![bytes, r(sa.pos), r(sa.xq), scales, r(sa.xs)], mk);
+                        }
+                        3 => d(sk.pack, vec![r(a.xn), r(sa.pos), r(sa.xq), r(sa.xs)], m),
+                        _ => d(sk.pack, vec![r(a.xn), r(sa.pos), r(sa.xp)], mk),
+                    }
                     let coop = if self.tuning.prefill_small_m != 0 && m <= self.tuning.prefill_small_m { sk.coop_small.or(sk.coop) } else { sk.coop };
+                        // Sum ceil(c_i/bm) <= ceil(sum c_i/bm) + experts - 1.
+                        let groups = |width: u32, bm: u32, bn: u32| {
+                            if self.tuning.moe_grid == 0 { pf::gemm_seg_groups(e, m, width, bm, bn) }
+                            else { (mk.div_ceil(bm) + e - 1) * (width/bn) }
+                        };
                     if let Some([(pg, gbm, gbn), (pd, dbm, dbn)]) = coop {
-                        d(pg, vec![r(a.state), Range::part(gqb, 0, gso), r(sa.xp), r(am.egu), Range::part(gqb, gso, gqb.size - gso), r(sa.segs)], pf::gemm_seg_groups(e, m, 2 * mi, gbm, gbn));
-                        d(sk.swiglu, vec![r(a.state), r(am.egu), r(sa.hp)], (mk * mi).div_ceil(256));
-                        d(pd, vec![r(a.state), Range::part(dqb, 0, dso), r(sa.hp), r(am.ey), Range::part(dqb, dso, dqb.size - dso), r(sa.segs)], pf::gemm_seg_groups(e, m, h32, dbm, dbn));
-                        d(sk.combine, vec![r(am.ey), r(am.route), r(am.esum), r(sa.pos)], m * h32.div_ceil(256));
+                        let src = if indirect { list_slice } else { r(a.state) };
+                        let gu_in = if indirect { r(a.xn) } else { r(sa.xp) };
+                        let gu_out = if fused { r(sa.hp) } else { r(am.egu) };
+                        if let Some((ps, sbm, sbn)) = sk.short[0] {
+                            d(ps, vec![src, Range::part(gqb, 0, gso), gu_in, gu_out, Range::part(gqb, gso, gqb.size - gso), r(sa.segs)], groups(2 * mi, sbm, sbn));
+                        }
+                        d(pg, vec![src, Range::part(gqb, 0, gso), gu_in, gu_out, Range::part(gqb, gso, gqb.size - gso), r(sa.segs)], groups(2 * mi, gbm, gbn));
+                        if !fused {
+                            d(sk.swiglu, vec![r(a.state), r(am.egu), r(sa.hp)], (mk * mi).div_ceil(256));
+                        }
+                        if let Some((ps, sbm, sbn)) = sk.short[1] {
+                            d(ps, vec![r(a.state), Range::part(dqb, 0, dso), r(sa.hp), r(am.ey), Range::part(dqb, dso, dqb.size - dso), r(sa.segs)], groups(h32, sbm, sbn));
+                        }
+                        d(pd, vec![r(a.state), Range::part(dqb, 0, dso), r(sa.hp), r(am.ey), Range::part(dqb, dso, dqb.size - dso), r(sa.segs)], groups(h32, dbm, dbn));
+                        d(sk.combine, vec![r(am.ey), r(am.route), r(am.esum), r(sa.pos)], m * h32.div_ceil(256 * self.tuning.moe_combine.max(1)));
                     } else {
-                    d(sk.quant_gu, vec![r(sa.xp), r(sa.xq), r(sa.xs)], mk);
+                    if self.tuning.moe_pack < 2 {
+                        d(sk.quant_gu, vec![r(sa.xp), r(sa.xq), r(sa.xs)], mk);
+                    }
                     let (n, bm, bn) = sk.groups_gu;
-                    d(sk.gemm_gu, vec![r(a.state), Range::part(gqb, 0, gso), r(sa.xq), r(am.egu), r(sa.xs), Range::part(gqb, gso, gqb.size - gso), r(sa.segs)], pf::gemm_seg_groups(e, m, n, bm, bn));
+                    d(sk.gemm_gu, vec![r(a.state), Range::part(gqb, 0, gso), r(sa.xq), r(am.egu), r(sa.xs), Range::part(gqb, gso, gqb.size - gso), r(sa.segs)], groups(n, bm, bn));
                     d(sk.swiglu, vec![r(a.state), r(am.egu), r(sa.hp)], (mk * mi).div_ceil(256));
                     d(sk.quant_dn, vec![r(sa.hp), r(sa.xq), r(sa.xs)], mk);
                     let (n, bm, bn) = sk.groups_dn;
-                    d(sk.gemm_dn, vec![r(a.state), Range::part(dqb, 0, dso), r(sa.xq), r(am.ey), r(sa.xs), Range::part(dqb, dso, dqb.size - dso), r(sa.segs)], pf::gemm_seg_groups(e, m, n, bm, bn));
-                    d(sk.combine, vec![r(am.ey), r(am.route), r(am.esum), r(sa.pos)], m * h32.div_ceil(256));
+                    d(sk.gemm_dn, vec![r(a.state), Range::part(dqb, 0, dso), r(sa.xq), r(am.ey), r(sa.xs), Range::part(dqb, dso, dqb.size - dso), r(sa.segs)], groups(n, bm, bn));
+                    d(sk.combine, vec![r(am.ey), r(am.route), r(am.esum), r(sa.pos)], m * h32.div_ceil(256 * self.tuning.moe_combine.max(1)));
                     }
                 } else {
                     let mvg = |n: u32| kn::matvec_groups(n, mw, self.qrows);
                     let mut gu = self.mvb(mo.gate_up, &[r(a.xn), r(am.egu)]);
-                    gu.push(r(am.lists));
+                    gu.push(list_slice);
                     d(km.gate_up, gu, e * mvg(2 * mi));
                     let mut dn = self.mvb(mo.down, &[r(am.egu), r(am.ey)]);
-                    dn.push(r(am.lists));
+                    dn.push(list_slice);
                     d(km.down, dn, e * mvg(h32));
                     d(km.combine, vec![r(am.ey), r(am.route), r(am.esum)], m * h32.div_ceil(256));
                 }
@@ -4441,6 +4936,7 @@ impl Engine {
             let hrow = |b: Buffer| Range::part(b, row * h32 as u64 * 2, h32 as u64 * 2);
             let pre = if mtp_rows { k4.pre_keep } else { k4.pre_inj };
             d(pre, vec![Range::part(a4.hx, row * hh * 4, hh * 4), r(hm.norm), r(a4.hn), hrow(a.x), Range::part(a4.dn, row * dr * 2, dr * 2), hrow(a4.y1)], hc);
+            if inspect { d(SPLIT, Vec::new(), 0); }
             d(k4.mv_dn_last, self.mvb(hm.dn, &[r(a4.hn), r(a4.dn)]), mvg(lr));
             d(k4.act, vec![r(a4.dn), r(a4.u)], lr.div_ceil(256));
             d(k4.mv_up, self.mvb(hm.up, &[r(a4.u), r(a4.up)]), mvg(hc * h32));
@@ -4770,6 +5266,27 @@ impl Engine {
             }
         }
         Ok(pos)
+    }
+
+    /// Sizes of the current lane's Vulkan buffers and any MTP layer. Excludes independent QSA indexes and recurrent state.
+    pub fn kv_storage_bytes(&self) -> (u64, u64) {
+        let main = self.lanes[self.lane].iter().map(|(k, v)| k.size + v.size).sum();
+        let draft = match self.mtp_w.as_ref().map(|m| &m.layer.mixer) {
+            Some(Mixer::Attention { k_cache, v_cache, .. }) => k_cache.size + v_cache.size,
+            _ => 0,
+        };
+        (main, draft)
+    }
+
+    /// One lane's main K/V buffer memory requirements and device-local
+    /// usage/reservations in Herbert's entire arena, including padding.
+    pub fn kv_device_bytes(&self) -> (u64, u64, u64) {
+        let required = self.lanes[self.lane].iter().flat_map(|&(k,v)| [k,v]).map(|b| {
+            // SAFETY: all buffers are bound and live until the arena is freed.
+            unsafe { self.gpu.device.get_buffer_memory_requirements(b.buf) }.size
+        }).sum();
+        let (used,reserved)=self.arena.device_chunk_bytes(&self.gpu);
+        (required,used,reserved)
     }
 
     /// The conversation's state, read back piece by piece: the DeltaNet's conv and recurrent states layer by layer (`conv L`,
@@ -5641,6 +6158,17 @@ impl Engine {
         self.sparse_block = false;
         let p0 = self.pos;
         self.run_ops(ids, ops)?;
+        if let Some(am) = self.a.moe.filter(|_| std::env::var_os("Q36_ROUTES").is_some() || (self.profile_prefill.is_some() && std::env::var_os("Q4_ROUTES_IN_PROFILE").is_some())) {
+            let stride = (self.tuning.prefill_block as usize + 1) * 256;
+            if self.config.moe.is_some_and(|mc| mc.num_experts == 256) && am.lists.mapped()
+                && am.lists.size as usize >= 4 * stride * self.config.num_layers {
+                for l in 0..self.config.num_layers {
+                    // SAFETY: mapped coherent memory after submit_wait, range checked above.
+                    let counts = unsafe { std::slice::from_raw_parts((am.lists.ptr as *const u32).add(l*stride),256) };
+                    eprintln!("[q36_routes] {p0} {m} {l} {counts:?}");
+                }
+            }
+        }
         // Qwen4's MTP: its layer over the block's rows (its K/V), the last one left for the next token.
         if self.mtp_w.is_some() {
             self.mtp_block(ids, p0)?;
@@ -5671,6 +6199,10 @@ impl Engine {
         // the driver's watchdog (amdgpu: DEVICE_LOST).
         let mut base = 0u32;
         let (mut rec, mut run_t) = (0.0, 0.0);
+        let trace = std::env::var_os("Q4_LAYER_DIR").filter(|_| self.a.q4.is_some() && self.pos == 0 && m == 256);
+        if trace.is_some() && (self.tuning.prefill_split > 0 || self.config.num_layers != 40 || self.config.hidden_size != 2048) {
+            return Err(HerbertError::Config("layer capture requires Qwen4 35B and prefill.split=0".into()));
+        }
         for (n, segment) in ops.split(|op| matches!(op, Op::Split)).enumerate() {
             let t0 = Instant::now();
             let cb = self.record(segment, false, pool, base, n == 0, None)?;
@@ -5680,6 +6212,18 @@ impl Engine {
             run_t += t1.elapsed().as_secs_f64();
             self.gpu.free(cb);
             run?;
+            if let Some(dir) = &trace {
+                if n < 40 {
+                    let hx = self.a.q4.expect("Qwen4").hx;
+                    let mut out = Vec::new();
+                    for i in [0u64,1,16,127,255] {
+                        if n == 39 && i != 255 { continue; }
+                        out.extend(self.arena.download(&self.gpu,hx,i*8192*4,8192*4)?);
+                    }
+                    let file = PathBuf::from(dir).join(format!("layer{n}.f32"));
+                    if !file.exists() { std::fs::write(file,out)?; }
+                }
+            }
             base += segment.len() as u32 + 1;
         }
         if self.host_time {

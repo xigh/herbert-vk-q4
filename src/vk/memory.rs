@@ -86,6 +86,12 @@ fn storage_buffer_bits(gpu: &Gpu) -> Result<u32> {
 }
 
 impl Arena {
+    pub(crate) fn device_chunk_bytes(&self, gpu: &Gpu) -> (u64, u64) {
+        self.chunks.iter().filter(|c| {
+            gpu.mem_props.memory_types[c.type_index as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        }).fold((0, 0), |(used, reserved), c| (used+c.used, reserved+c.size))
+    }
+
     pub fn new(gpu: &Gpu) -> Result<Arena> {
         let p = &gpu.mem_props;
         let bits = storage_buffer_bits(gpu)?;

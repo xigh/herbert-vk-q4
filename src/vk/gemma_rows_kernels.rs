@@ -1455,6 +1455,10 @@ pub struct CombineRows {
 /// the same order as over `qsa_kernels::qsa_gather`'s rows, so the same sums. Bindings [`sdpa_split_gqs`]'s then `sel`.
 #[allow(clippy::too_many_arguments)]
 pub fn sdpa_split_sel(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32, splits: u32, gq: u32, q_stride: u32, scale: f32, sel: Option<u32>, batch: Option<SplitRows>, sg: u32) -> Emitted {
+    sdpa_split_sel_format(heads, kv_heads, hd, capacity, window, splits, gq, q_stride, scale, sel, batch, sg, super::kv8::Layout::Fp16)
+}
+
+pub(super) fn sdpa_split_sel_format(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window: u32, splits: u32, gq: u32, q_stride: u32, scale: f32, sel: Option<u32>, batch: Option<SplitRows>, sg: u32, layout: super::kv8::Layout) -> Emitted {
     assert!(sdpa_split_fits(hd, sg));
     assert!(gq >= 1 && (heads / kv_heads).is_multiple_of(gq), "{gq} heads a group of {}", heads / kv_heads);
     let mut k = Kernel::new(WG, sg);
@@ -1465,8 +1469,8 @@ pub fn sdpa_split_sel(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window:
     let scores = k.buffer(4, Elem::F32);
     k.coherent(scores);
     let partial = k.buffer(5, Elem::F32);
-    let kc4 = k.buffer(6, Elem::UVec4);
-    let vc4 = k.buffer(7, Elem::UVec4);
+    let kc4 = k.buffer(6, if layout.compact() { Elem::U32 } else { Elem::UVec4 });
+    let vc4 = k.buffer(7, if layout.compact() { Elem::U32 } else { Elem::UVec4 });
     let scratch = k.shared(k.subgroups() + 1, true);
     let chunks = hd / 8;
     let lanes = chunks.min(sg);
@@ -1634,7 +1638,7 @@ pub fn sdpa_split_sel(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window:
             let jc = k.u(j as u32 * lanes);
             let c = k.iadd(sub_lane, jc);
             let at = k.iadd(kb, c);
-            let wv = k.ld(kc4, at);
+            let wv = super::kv8::load(k, kc4, at, layout);
             for i in 0..4u32 {
                 let ww = k.comp(wv, i);
                 let lo_f = k.lo_f(ww);
@@ -1715,7 +1719,7 @@ pub fn sdpa_split_sel(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window:
         let row = k.imul(t, chunks_v);
         let row = k.iadd(kv_base_v, row);
         let at = k.iadd(row, cidx);
-        let wv = k.ld(vc4, at);
+        let wv = super::kv8::load(k, vc4, at, layout);
         let mut vals = Vec::with_capacity(8);
         for i in 0..4u32 {
             let ww = k.comp(wv, i);
@@ -1793,7 +1797,8 @@ pub fn sdpa_split_sel(heads: u32, kv_heads: u32, hd: u32, capacity: u32, window:
         Some(b) => format!("{qs}_rows{}", b.q_row),
         None => qs,
     };
-    done(format!("g_sdpa_split_h{heads}kv{kv_heads}d{hd}c{capacity}w{window}s{splits}v8{}{qs}", if gq > 1 { format!("_gq{gq}") } else { String::new() }), k, if sel.is_some() { 9 } else { 8 })
+    let suffix = layout.suffix();
+    done(format!("g_sdpa_split_h{heads}kv{kv_heads}d{hd}c{capacity}w{window}s{splits}v8{}{qs}{suffix}", if gq > 1 { format!("_gq{gq}") } else { String::new() }), k, if sel.is_some() { 9 } else { 8 })
 }
 
 /// Joins the slices of [`sdpa_split`]: `out[head][d] = Σ_s e^{m_s − M} a_s[d] /

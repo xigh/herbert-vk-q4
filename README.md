@@ -2,6 +2,10 @@
 
 Vulkan inference server with SPIR-V kernels generated at runtime. The G31 release candidate uses the original Gemma 4 26B-A4B IT QAT checkpoint and packs its text projections into G32 Q4 weights with FP16 scales at load time. The CPU counterpart is [Herbert JIT Q4](https://github.com/xigh/herbert-jit-q4).
 
+## Qwen4 35B-A3B on Radeon 780M
+
+[Build, reproduce the measurements and inspect the SPIR-V kernels](bench/780m/README.md). The Q4 + paired KV8 profile reached 47.08 decode tokens/s with multi-token prediction on three short Python tasks, up from 36.83 with ordinary decoding. The timing includes only decode steps. See the report for full request times, context limits and [license notices](NOTICE.md).
+
 ## Build
 
 ```sh

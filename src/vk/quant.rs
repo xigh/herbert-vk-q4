@@ -12,6 +12,12 @@ use crate::core::half16::{from_f32 as f32_to_half, to_f32 as half_to_f32};
 /// comes back exactly, up to the f16 rounding of `d`. The bytes `[data (n·k/2, padded to 256)][scales (n·k/32 f16)]`, the
 /// scales' offset, and the sums of squares of the weights and of the error.
 pub(crate) fn quantize_q4(raw: &[u8], n: usize, k: usize) -> (Vec<u8>, u64, f64, f64) {
+    quantize_q4_fit(raw, n, k, false)
+}
+
+/// Optional extra scale candidates and alternating least squares. The original
+/// candidate remains eligible. No accepted step can increase blockwise SSE.
+pub(crate) fn quantize_q4_fit(raw: &[u8], n: usize, k: usize, refine: bool) -> (Vec<u8>, u64, f64, f64) {
     assert!(k % 32 == 0 && raw.len() == 2 * n * k, "q4: {n}x{k}, {} bytes", raw.len());
     let nk2 = n * k / 2;
     let so = (nk2 as u64).next_multiple_of(256);
@@ -69,6 +75,32 @@ pub(crate) fn quantize_q4(raw: &[u8], n: usize, k: usize) -> (Vec<u8>, u64, f64,
                             if e < best_e {
                                 (best_e, best_d) = (e, dh16);
                                 best_q = q;
+                            }
+                        }
+                        if refine && best_e > 0.0 {
+                            // Include clipping and one half-step between quantisation levels.
+                            for c in [-8.5f32, 7.5, -9., 8., -9.5, 8.5, -7.5, 6.5] {
+                                let d = f32_to_half(m / c);
+                                let scale = half_to_f32(d);
+                                if scale == 0. || !scale.is_finite() { continue; }
+                                let err = fit_codes(&w, scale, &mut q);
+                                if err < best_e { (best_e, best_d, best_q) = (err, d, q); }
+                            }
+                            for _ in 0..5 {
+                                let mut xq = 0f64;
+                                let mut qq = 0i32;
+                                for (x, v) in w.iter().zip(best_q) {
+                                    let v = v as i32 - 8;
+                                    xq += *x as f64 * v as f64;
+                                    qq += v*v;
+                                }
+                                if qq == 0 { break; }
+                                let d = f32_to_half((xq / qq as f64) as f32);
+                                let scale = half_to_f32(d);
+                                if d == best_d || scale == 0. || !scale.is_finite() { break; }
+                                let err = fit_codes(&w, scale, &mut q);
+                                if err >= best_e { break; }
+                                (best_e, best_d, best_q) = (err, d, q);
                             }
                         }
                     } else {
@@ -179,6 +211,21 @@ pub(crate) fn bf16_to_f16_halves(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Independent, bit-identical ranges for the large Q8 projections.
+pub(crate) fn bf16_to_f16_parallel(raw: &[u8]) -> Vec<u8> {
+    use rayon::prelude::*;
+    if raw.len() < 524288 { return bf16_to_f16_halves(raw); }
+    assert_eq!(raw.len()%2,0);
+    let mut out = vec![0u8; raw.len()];
+    out.par_chunks_mut(262144).zip(raw.par_chunks(262144)).for_each(|(dst,src)| {
+        for (o,i) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
+            let v = crate::core::bf16::bf16_to_f32(u16::from_le_bytes([i[0],i[1]]));
+            o.copy_from_slice(&f32_to_half(v).to_le_bytes());
+        }
+    });
+    out
+}
+
 /// [`quantize_q4`]'s bytes of an `n × k` matrix with `extra` zero rows appended: what it writes for the padded matrix (a block
 /// of zeros is `d = 0` and zero nibbles), without quantising the zeros. The DeltaNet projection's padding (`proj.pad`) depends
 /// on the GEMM's tile; the Q4 cache keeps the matrix without it.
@@ -260,5 +307,83 @@ mod tests {
                 assert!((q as f32 * s - w).abs() <= s / 2.0 + 1e-6, "row {r} col {j}");
             }
         }
+    }
+}
+
+#[inline]
+fn fit_codes(w: &[f32;32], d: f32, q: &mut [u8;32]) -> f64 {
+    let inv = 1.0 / d;
+    let mut e = 0.0f64;
+    for i in 0..32 {
+        let v = (w[i] * inv).round().clamp(-8.,7.);
+        q[i] = (v as i32 + 8) as u8;
+        let r = (w[i] - v*d) as f64;
+        e += r*r;
+    }
+    e
+}
+
+#[test]
+fn q36_refinement_is_monotone() {
+    let mut improved = 0;
+    for b in 0..32 {
+        let raw: Vec<u8> = (0..32).flat_map(|i| {
+            let x = if b == 0 { 0.0 } else { ((i * 41 + b * 7) as f32).sin() * i as f32 / 31.0 };
+            ((x.to_bits() >> 16) as u16).to_le_bytes()
+        }).collect();
+        let base = quantize_q4(&raw,1,32);
+        let alt = quantize_q4_fit(&raw,1,32,true);
+        assert!(alt.3 <= base.3 && alt.1 == base.1 && alt.0.len() == base.0.len());
+        improved += (alt.3 < base.3) as usize;
+    }
+    assert!(improved > 0);
+}
+
+/// Materialize the exact half-precision reconstruction of the quantized
+/// dense weights once, leaving the sparse matrices and decode compressed.
+pub(crate) fn expand_q36(bytes: &[u8], so: u64, n: usize, k: usize, q8:bool) -> Vec<u16> {
+    use rayon::prelude::*;
+    let mut dst=vec![0u16;n*k];
+    assert!(k%32==0 && bytes.len()>=so as usize+n*k/16);
+    dst.par_chunks_exact_mut(32).enumerate().for_each(|(i,row)|{
+        let at=so as usize+2*i;
+        let d=half_to_f32(u16::from_le_bytes([bytes[at],bytes[at+1]]));
+        for j in 0..32 {
+            let code=if q8{
+                bytes[i*32+j] as i32-128
+            } else {
+                let b=bytes[i*16+j/8*4+j%4];
+                (((b>>(j/4%2*4))&15)^8) as i32-8
+            };
+            row[j]=f32_to_half(d*code as f32);
+        }
+    });
+    dst
+}
+
+#[test]
+fn q36_expanded_blocks() {
+    for eight in [true,false] {
+        let mut bytes=vec![0u8;260];
+        for i in 0..64{
+            if eight{bytes[i]=(i%16+120) as u8;}
+            else{bytes[i/8*4+i%4]|=(((i%16)^8) as u8)<<(i/4%2*4);}
+        }
+        bytes[256..258].copy_from_slice(&f32_to_half(0.125).to_le_bytes());
+        bytes[258..260].copy_from_slice(&f32_to_half(-0.25).to_le_bytes());
+        for (i,v) in expand_q36(&bytes,256,2,32,eight).iter().enumerate(){
+            assert_eq!(half_to_f32(*v),((i%16) as f32-8.)*if i<32{0.125}else{-0.25});
+        }
+    }
+}
+
+#[test]
+fn qwen4_parallel_bf16_conversion() {
+    // All BF16 bit patterns, including signed zeros, infinities and NaNs,
+    // with an unaligned final chunk and both sides of the parallel threshold.
+    let input: Vec<u8> = (0..=u16::MAX).cycle().take(262_159)
+        .flat_map(u16::to_le_bytes).collect();
+    for size in [0, 524_286, 524_288, input.len()] {
+        assert_eq!(bf16_to_f16_parallel(&input[..size]), bf16_to_f16_halves(&input[..size]));
     }
 }

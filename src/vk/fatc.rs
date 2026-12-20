@@ -73,6 +73,10 @@ pub fn sdpa_tc(s: AttnShape, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem: Co
 /// first row of the row's input, as [`super::prefill::qk_rope_append_rows_seg`] reads it): each row attends to its input's
 /// keys only, from that position to its own; the steps of keys start at the group's first row's input.
 pub fn sdpa_tc_seg(s: AttnShape, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem: CoopElem, seg: bool) -> Emitted {
+    sdpa_tc_seg_format(s, sg, bk, qtiles, qreg, elem, seg, super::kv8::Layout::Fp16)
+}
+
+pub(super) fn sdpa_tc_seg_format(s: AttnShape, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem: CoopElem, seg: bool, layout: super::kv8::Layout) -> Emitted {
     let hd = s.head_dim;
     let g = s.heads / s.kv_heads;
     let wg = g * qtiles * sg;
@@ -82,8 +86,8 @@ pub fn sdpa_tc_seg(s: AttnShape, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem
     let mut k = Kernel::new(wg, sg);
     let st = k.buffer(0, Elem::U32);
     let qkv = k.buffer(1, Elem::U16);
-    let kc4 = k.buffer(2, Elem::UVec4);
-    let vc4 = k.buffer(3, Elem::UVec4);
+    let kc4 = k.buffer(2, if layout.compact() { Elem::U32 } else { Elem::UVec4 });
+    let vc4 = k.buffer(3, if layout.compact() { Elem::U32 } else { Elem::UVec4 });
     let out = k.buffer(4, Elem::U16);
     let segb = if seg { Some(k.buffer(5, Elem::U32)) } else { None };
     let rs = cells + 1; // uvec4 per staged row of K or V, one spare against bank conflicts
@@ -242,9 +246,9 @@ pub fn sdpa_tc_seg(s: AttnShape, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem
                 let at = k.imul(kp, cellsc);
                 let at = k.iadd(at, kvb);
                 let at = k.iadd(at, c);
-                let kv = k.ld(kc4, at);
+                let kv = super::kv8::load(k, kc4, at, layout);
                 let kv = zero_unless(k, ok, kv);
-                let vv = k.ld(vc4, at);
+                let vv = super::kv8::load(k, vc4, at, layout);
                 let vv = zero_unless(k, ok, vv);
                 let sa = k.imul(j, rsc);
                 let sa = k.iadd(sa, c);
@@ -438,5 +442,6 @@ pub fn sdpa_tc_seg(s: AttnShape, sg: u32, bk: u32, qtiles: u32, qreg: bool, elem
         k.sg_barrier();
     }
     let tag = format!("{}{}", if qtiles > 1 { format!("_q{qtiles}") } else { String::new() }, if qreg { "_qr" } else { "" }) + if tm != T16 { "_m8" } else { "" };
-    done(format!("sdpa_tc_h{}kv{}d{}_k{bk}{tag}{}{}{}", s.heads, s.kv_heads, hd, if s.gated { String::new() } else { s.tag() }, if elem == CoopElem::F16 { "_f16" } else { "" }, if seg { "_seg" } else { "" }), k, if seg { 6 } else { 5 })
+    let suffix = layout.suffix();
+    done(format!("sdpa_tc_h{}kv{}d{}_k{bk}{tag}{}{}{}{suffix}", s.heads, s.kv_heads, hd, if s.gated { String::new() } else { s.tag() }, if elem == CoopElem::F16 { "_f16" } else { "" }, if seg { "_seg" } else { "" }), k, if seg { 6 } else { 5 })
 }

@@ -455,7 +455,17 @@ impl Kernel {
         }
         self.b.entry_point(spirv::ExecutionModel::GLCompute, self.func, "main", self.interface.clone());
         self.b.execution_mode(self.func, spirv::ExecutionMode::LocalSize, [self.local_size, 1, 1]);
-        self.b.module().assemble()
+        let mut module = self.b.module();
+        // Keep the first NoContraction decoration per result. Vulkan disallows repeats
+        // even when an explicit no_contract() and the strict arithmetic path agree.
+        if std::env::var_os("Q36_LEGACY_ANNOTATIONS").is_none() {
+            let mut seen = std::collections::HashSet::new();
+            module.annotations.retain(|i| match (i.class.opcode, i.operands.as_slice()) {
+                (spirv::Op::Decorate, [rspirv::dr::Operand::IdRef(id), rspirv::dr::Operand::Decoration(spirv::Decoration::NoContraction)]) => seen.insert(*id),
+                _ => true,
+            });
+        }
+        module.assemble()
     }
 
     // ── types, constants ──────────────────────────────────────────────────
@@ -986,6 +996,21 @@ impl Kernel {
         }
         m
     }
+    /// One gfx11 input fragment per lane. K is contiguous in each byte quartet.
+    pub fn coop_from_bytes(&mut self, ty: Word, words: [Word;4]) -> Word {
+        assert!(self.t.u8 != 0);
+        let mut m = self.b.constant_null(ty);
+        for (i,w) in words.into_iter().enumerate() {
+            for j in 0..4 {
+                let shift = self.u(j*8);
+                let x = self.shr(w,shift);
+                let byte = self.b.u_convert(self.t.u8,None,x).unwrap();
+                m = self.b.composite_insert(ty,None,byte,m,[i as u32*4+j]).unwrap();
+            }
+        }
+        m
+    }
+
     /// The f32 matrix `m` (`n` elements an invocation) converted to the f16 matrix `ty` element by element (composite extracts
     /// and inserts instead of one conversion of the whole matrix: on ANV the conversion takes the matrix as one vector, which
     /// keeps every accumulator whole at a loop's exit).
@@ -1669,6 +1694,12 @@ impl Kernel {
         let ty = self.h2_type();
         self.b.f_mul(ty, None, a, b).unwrap()
     }
+    /// Separate rounding of the sum, also when a product precedes it.
+    pub fn h2_add_rounded(&mut self, a: Word, b: Word) -> Word {
+        let ty = self.h2_type();
+        let sum = self.b.f_add(ty, None, a, b).unwrap();
+        self.no_contract(sum)
+    }
     /// The bits of an `f16vec2` as a `u32` (low, high).
     pub fn h2_bits(&mut self, v: Word) -> Word {
         self.h2_type();
@@ -1678,6 +1709,16 @@ impl Kernel {
     pub fn h2_sub(&mut self, a: Word, b: Word) -> Word {
         let ty = self.h2_type();
         self.b.f_sub(ty, None, a, b).unwrap()
+    }
+    /// Saturate finite FP16 products that rounded to +/- infinity.
+    pub fn h2_finite(&mut self, v: Word) -> Word {
+        let ty = self.h2_type();
+        let lower = self.u(0xfbff_fbff);
+        let upper = self.u(0x7bff_7bff);
+        let lower = self.h2_from_bits(lower);
+        let upper = self.h2_from_bits(upper);
+        let u = self.b.ext_inst(ty, None, self.glsl, glsl::FMIN, [Operand::IdRef(v), Operand::IdRef(upper)]).unwrap();
+        self.b.ext_inst(ty, None, self.glsl, glsl::FMAX, [Operand::IdRef(u), Operand::IdRef(lower)]).unwrap()
     }
     /// The two halves widened to f32 (exactly), apart.
     pub fn h2_to_f(&mut self, v: Word) -> (Word, Word) {

@@ -1881,6 +1881,10 @@ fn qk_norm_of(k: &mut Kernel, x: Word, qn: Buf, kn: Buf, is_q: Word, lid: Word, 
 }
 
 pub fn qk_rope_append(s: AttnShape, sg: u32) -> Emitted {
+    qk_rope_append_format(s, sg, super::kv8::Layout::Fp16)
+}
+
+pub(super) fn qk_rope_append_format(s: AttnShape, sg: u32, layout: super::kv8::Layout) -> Emitted {
     let hd = s.head_dim;
     let half = s.rotary / 2;
     let mut k = Kernel::new(hd, sg);
@@ -1967,7 +1971,7 @@ pub fn qk_rope_append(s: AttnShape, sg: u32) -> Emitted {
                     let pr = k.imul(p, hdc);
                     let a = k.iadd(base, pr);
                     let a = k.iadd(a, lid);
-                    k.st(kc, a, b);
+                    if layout.compact() { super::kv8::append(k, kc, a, b, layout); } else { k.st(kc, a, b); }
                 },
             );
         },
@@ -1992,10 +1996,11 @@ pub fn qk_rope_append(s: AttnShape, sg: u32) -> Emitted {
             let pr = k.imul(p, hdc);
             let a = k.iadd(base, pr);
             let a = k.iadd(a, lid);
-            k.st(vc, a, v);
+            if layout.compact() { super::kv8::append(k, vc, a, v, layout); } else { k.st(vc, a, v); }
         },
     );
-    done(format!("qk_rope_append_h{}kv{}d{}{}", s.heads, s.kv_heads, hd, s.tag()), k, 8)
+    let suffix = layout.suffix();
+    done(format!("qk_rope_append_h{}kv{}d{}{}{suffix}", s.heads, s.kv_heads, hd, s.tag()), k, 8)
 }
 
 /// Decode attention, one group per query head, over the `pos + 1` cached keys.

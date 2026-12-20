@@ -217,6 +217,19 @@ impl Q4Gemm {
         let (sgm, sgn, tm, tn, ks, stages) = self.tile;
         pf::gemm_q4_khr_mem(self.kd, self.nn, self.out, self.sg, sgm, sgn, tm, tn, ks, stages, self.mf, self.abl, (self.rt, self.kt), self.ax, self.rs, self.w8, self.seg, if self.seg > 0 { pf::GemmMem::default() } else { self.mem })
     }
+    pub(crate) fn gemm_compact(&self) -> Emitted {
+        self.gemm_compact_tiled(false)
+    }
+
+    pub(crate) fn gemm_compact_tiled(&self, packed: bool) -> Emitted {
+        let (sgm, sgn, tm, tn, ks, stages) = self.tile;
+        assert!(self.seg > 0);
+        assert!(!packed || self.pack_shape() == (64, 2));
+        let mem = pf::GemmMem { w: packed, s: packed, ..Default::default() };
+        pf::gemm_q4_khr_mapped(self.kd, self.nn, self.out, self.sg, sgm, sgn, tm, tn, ks, stages, self.mf, self.abl,
+            (self.rt, self.kt), self.ax, self.rs, self.w8, self.seg, mem, true)
+    }
+
 
     pub(crate) fn groups(&self, m: u32) -> u32 {
         pf::gemm_u8_groups(m, self.nn, self.bm, self.bn)

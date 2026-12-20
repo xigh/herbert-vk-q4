@@ -3008,7 +3008,9 @@ pub fn bench_qsa(gpu: &Gpu) -> Result<()> {
     let gmax = cap / s.compress;
     let sg = gpu.subgroup;
     let ps = Pipeline::new(gpu, &qk::qsa_score(s, sg, None))?;
-    let pl = Pipeline::new(gpu, &qk::qsa_select(s, sg, None))?;
+    let packed = std::env::var_os("Q4_RADIX").is_some();
+    let pl = Pipeline::new(gpu, &if packed { qk::select_radix(s, sg, None, true) } else { qk::qsa_select(s, sg, None) })?;
+    let baseline = if packed { Some(Pipeline::new(gpu, &qk::qsa_select(s, sg, None))?) } else { None };
     let pg = Pipeline::new(gpu, &qk::qsa_gather(kvh, hd_kv, cap, seen, sg, false))?;
     let mut rng = Rng(0x5EED_0123_4567_89AB);
     let mut all_ok = true;
@@ -3110,6 +3112,23 @@ pub fn bench_qsa(gpu: &Gpu) -> Result<()> {
         }
         all_ok &= sel_ok && gather_ok;
         println!("QSA,{case},p={p},groups={groups},scores same bits {same_bits}/{groups} worst rel {worst:.2e},ties at threshold {ties},count {count}/{},selection {},gather {}", want.len(), if sel_ok { "identical" } else { "DIFFERENT" }, if gather_ok { "identical" } else { "DIFFERENT" });
+        if let Some(base) = &baseline {
+            let inputs = [w(b_state), w(b_sc), w(b_sel), w(b_sg)];
+            let mut stats = [Vec::new(),Vec::new()];
+            for trial in 0..12 {
+                for j in 0..2 {
+                    let i = (j + trial) % 2;
+                    let pipeline = if i == 0 { base } else { &pl };
+                    let sec = timed(gpu, 32, &|cb| pipeline.dispatch(gpu, cb, &inputs, 1))?;
+                    if trial >= 2 { stats[i].push(sec * 1.0e6 / 32.0); }
+                }
+            }
+            println!("RADIX,{case},wave={sg},before={:?},after={:?}", stats[0], stats[1]);
+            // Compare the original GPU selection as well as the CPU reference.
+            gpu.run_once(|cb| base.dispatch(gpu, cb, &inputs, 1))?;
+            let old = u32s(arena.download_staged(gpu, b_sel, 0, want.len()*4)?);
+            if old != want { all_ok=false; println!("RADIX,{case},baseline differs"); }
+        }
         // `qsa.direct`: Qwen4's split attention (16 heads, 2 KV heads, 256 wide, gated query rows) over the gathered rows, and through
         // `sel` in the caches; their partial sums must be the same bits. f16 caches and query this time (no NaN patterns).
         let h16 = crate::core::half16::from_f32;
@@ -3198,6 +3217,7 @@ pub fn bench_qsa(gpu: &Gpu) -> Result<()> {
             pb.destroy(gpu);
         }
     }
+    if let Some(p) = baseline { p.destroy(gpu); }
     for p in [ps, pl, pg] {
         p.destroy(gpu);
     }
@@ -3972,4 +3992,170 @@ pub fn emit_q4_seq(dir: &std::path::Path, sg: u32) {
             crate::spv::dump(Some(dir), &e.name, &e.words);
         }
     }
+}
+
+/// Isolated controls for Qwen3.6. Match the distinct active experts of a
+/// histogram, read every weight word and its scale exactly once per launch.
+/// The checksum is observable and every source element contributes.
+fn q36_reads(kd: u32,n:u32) -> super::types::Emitted {
+    let mut k=Kernel::new(256,32);
+    let list=k.buffer(0,Elem::U32);
+    let w=k.buffer(1,Elem::UVec4);
+    let d=k.buffer(2,Elem::U16);
+    let out=k.buffer(3,Elem::U32);
+    let g=k.flat_group();
+    let groups=k.u(n*kd/(32*256*8));
+    let rank=k.udiv(g,groups);
+    let expert=k.ld(list,rank);
+    let offset=k.umod(g,groups);
+    let start=k.imul(expert,groups);
+    let ix=k.iadd(start,offset);
+    let step=k.u(256*8);
+    let ix=k.imul(ix,step);
+    let lane=k.local_id();
+    let base=k.iadd(ix,lane);
+    let mut sum=k.u(0);
+    for j in 0..8 {
+        let c=k.u(256*j);
+        let at=k.iadd(base,c);
+        let x=k.ld(w,at);
+        let s=k.ld(d,at);
+        sum=k.iadd(sum,s);
+        for part in 0..4{
+            let y=k.comp(x,part);
+            sum=k.iadd(sum,y);
+        }
+    }
+    let id=k.global_id();
+    k.st(out,id,sum);
+    kn::done(format!("q36_reads_{kd}x{n}"),k,4)
+}
+
+pub fn q36_replay(gpu:&Gpu,path:&std::path::Path,hist:std::collections::BTreeMap<String,Vec<u32>>)->Result<()> {
+    use super::prefill as pf;
+    use crate::core::half16::{from_f32,to_f32};
+    let cache=super::q4cache::Q4Cache::open(path,"3e2819747f169e42")?.map_err(HerbertError::Backend)?;
+    let mut rng=Rng(0xd234_9e35_4fed_87ac);
+    let reps=std::env::var("REPEAT").ok().and_then(|x| x.parse().ok()).unwrap_or(11);
+    println!("pattern,role,active,tiles,variant,groups,median_us,min_us,unique_GBs,different,max_abs,cpu_max_abs");
+    for (pattern,counts) in hist {
+        let layer=pattern.parse::<u32>().unwrap_or(32);
+        assert!(counts.len()==256 && counts.iter().sum::<u32>()==2048);
+        let mut table=vec![0u32;3*256];
+        let mut active=Vec::new();
+        let mut off=0;
+        for (i,&c) in counts.iter().enumerate(){
+            table[i]=off;
+            table[256+i]=c;
+            if c>0 {active.push(i as u32);}
+            for j in 0..c.div_ceil(16){
+                table.push(i as u32);
+                table.push(j);
+            }
+            table[512+i]=(table.len() as u32-768)/2;
+            off+=c;
+        }
+        let tiles=table[767];
+        for (role,kd,n) in [("gate_up",2048u32,1024u32),("down",512,2048)]{
+            let (ku,nu)=(kd as usize,n as usize);
+            let mut arena=Arena::new(gpu)?;
+            let (raw,so,_,_)=cache.get(&format!("{layer}.experts.{role}"),256*nu,ku).expect("Qwen3.6 matrix");
+            let packed=super::q36_wmma::pack(raw,so as usize,256*nu,ku);
+            let x:Vec<u16>=(0..2048*ku).map(|_|from_f32(rng.next())).collect();
+            let mut st=vec![0u32;64];
+            st[super::types::STATE_ROWS as usize]=256;
+            let state=arena.alloc_with(gpu,as_bytes(&st),Place::Device)?;
+            let input=arena.alloc_with(gpu,as_bytes(&x),Place::Device)?;
+            let output=arena.alloc(gpu,(2048*nu*2) as u64,Place::Device)?;
+            let list=arena.alloc_with(gpu,as_bytes(&active),Place::Device)?;
+            let seg=arena.alloc_with(gpu,as_bytes(&table),Place::Device)?;
+            let w=arena.alloc_with(gpu,raw,Place::Device)?;
+            let wp=arena.alloc_with(gpu,&packed,Place::Device)?;
+            let reads=n*kd/(32*256*8)*active.len() as u32;
+            let sink=arena.alloc(gpu,(reads*256*4) as u64,Place::Device)?;
+            let traffic=active.len() as f64*nu as f64*ku as f64*18./32.;
+            let mut reference:Vec<u8>=Vec::new();
+            let ablate = std::env::var_os("Q36_ABLATE").is_some();
+            let (wt, wr) = if ablate {
+                let t = super::q36_wmma::pack_mode(raw, so as usize, 256*nu, ku, false);
+                let mut r = raw.to_vec();
+                for word in r[..256*nu*ku/2].chunks_exact_mut(4) {
+                    let x = u32::from_le_bytes(word[..].try_into().unwrap());
+                    word.copy_from_slice(&super::q36_wmma::permute(x).to_le_bytes());
+                }
+                (arena.alloc_with(gpu, &t, Place::Device)?, arena.alloc_with(gpu, &r, Place::Device)?)
+            } else { (w, w) };
+            let cases: &[u32] = if ablate {
+                &[99,0,1,41,11,51,2,52,12,42,44,14,54,4,98]
+            } else { &[99,0,1,2,4,8,11,12,14,18,98] };
+            let mut family: [Option<Vec<u8>>; 2] = [None, None];
+            for &v in cases {
+                let mut groups=reads;
+                let b=match v / 10 { 1=>wp, 4=>wt, 5=>wr, _=>w };
+                let data=Range::part(b,0,so);
+                let scale=Range::part(b,so,b.size-so);
+                let mut binds=vec![Range::whole(state),data,Range::whole(input),Range::whole(output),scale,Range::whole(seg)];
+                let em=if v>=98{
+                    binds=vec![Range::whole(list),data,scale,Range::whole(sink)];
+                    q36_reads(kd,n)
+                }else if v==0{
+                    let t=pf::CoopTile{mt:16,nt:16,kt:16,sgm:1,sgn:2,tm:1,tn:2,stage:2,workgroup:false,tensor:false,direct:false};
+                    groups=(2048/16+255)*(n/64);
+                    pf::gemm_coop_q4_schedule(kd,n,Out::Bf16,32,t,256,false,0,1,true,true)
+                }else{
+                    groups=(2048/16+255)*(n/(16*(v%10)));
+                    super::q36_wmma::experts_layout(kd,n,256,v%10,matches!(v/10,1|4),matches!(v/10,1|5))
+                };
+                let p=Pipeline::new(gpu,&em)?;
+                let mut tms=vec![];
+                for run in 0..reps+2{
+                    let t=timed(gpu,1,&|cb|p.dispatch(gpu,cb,&binds,groups))?;
+                    if run>=2{tms.push(t*1e6);}
+                }
+                tms.sort_by(f64::total_cmp);
+                let us=tms[tms.len()/2];
+                let (mut diff,mut max,mut cpu)=(0,0f32,0f32);
+                if v<98 {
+                    let y=arena.download_staged(gpu,output,0,2048*nu*2)?;
+                    let cvt=|s:&[u8],i:usize|to_f32(u16::from_le_bytes([s[2*i],s[2*i+1]]));
+                    if reference.is_empty(){reference=y.clone();}
+                    if ablate && v != 0 {
+                        let group = matches!(v/10,1|5) as usize;
+                        if let Some(first) = &family[group] {
+                            assert!(first == &y, "ordering-only change in {pattern}/{role}, variant {v}");
+                        } else { family[group] = Some(y.clone()); }
+                    }
+                    for j in 0..2048*nu {
+                        let a=cvt(&reference,j);
+                        let b=cvt(&y,j);
+                        assert!(a.is_finite() && b.is_finite());
+                        diff+=(a!=b) as u32;
+                        max=max.max((a-b).abs());
+                    }
+                    // Independent CPU spot checks include first and last rows of
+                    // each segment, every column tile and every raw nibble.
+                    for &id in &active {
+                        let e=id as usize;
+                        for row in [table[e],table[e]+counts[e]-1] {
+                            let col=(e*277+row as usize*3)%nu;
+                            let wrow=(e*nu+col)*ku;
+                            let mut value=0f64;
+                            for i in 0..ku {
+                                let byte=raw[wrow/2+(i/8)*4+i%4];
+                                let val=(((byte>>(4*(i/4%2)))&15)^8) as i32-8;
+                                let scale=cvt(raw,so as usize/2+(wrow+i)/32);
+                                let w=to_f32(from_f32(val as f32*scale));
+                                value+=w as f64*to_f32(x[row as usize*ku+i]) as f64;
+                            }
+                            cpu=cpu.max((value as f32-cvt(&y,row as usize*nu+col)).abs());
+                        }
+                    }
+                }
+                println!("{pattern},{role},{},{tiles},{v},{groups},{us:.3},{:.3},{:.3},{diff},{max:.8},{cpu:.8}",active.len(),tms[0],traffic/(us*1e3));
+                p.destroy(gpu);
+            }
+            arena.destroy(gpu);
+        }
+    }
+    Ok(())
 }

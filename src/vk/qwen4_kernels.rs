@@ -32,7 +32,7 @@ pub enum HcIn {
 /// dn (16-bit, the previous mixer's), y_cur (16-bit [h])`; groups `hc`, one a stream. With `norm` false, only the update (the
 /// PLE layer runs between it and the norm): `hn` and `y_cur` untouched.
 pub fn hc_pre(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool, sg: u32) -> Emitted {
-    hc_pre_impl(hc, h, lowrank, eps, input, norm, sg, None)
+    hc_pre_impl(hc, h, lowrank, eps, input, norm, sg, None, false)
 }
 
 /// [`hc_pre`] over the rows of a prefill block: `hx (f32 [rows][hc][h])`, `hn (16-bit [rows][hc][h])`, `y_prev` and `y_cur`
@@ -40,11 +40,11 @@ pub fn hc_pre(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool, 
 /// the decode's sums in the decode's order, row by row.
 #[allow(clippy::too_many_arguments)]
 pub fn hc_pre_rows(hc: u32, h: u32, lowrank: u32, dn_stride: u32, eps: f32, input: HcIn, norm: bool, sg: u32) -> Emitted {
-    hc_pre_impl(hc, h, lowrank, eps, input, norm, sg, Some(dn_stride))
+    hc_pre_impl(hc, h, lowrank, eps, input, norm, sg, Some(dn_stride), false)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn hc_pre_impl(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool, sg: u32, rows: Option<u32>) -> Emitted {
+pub(super) fn hc_pre_impl(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool, sg: u32, rows: Option<u32>, retain: bool) -> Emitted {
     assert!(h.is_multiple_of(hc), "h = {h} is not a multiple of hc = {hc}");
     let wg = 256;
     let mut k = Kernel::new(wg, sg);
@@ -92,10 +92,8 @@ fn hc_pre_impl(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool,
     } else {
         None
     };
-    let zero_f = k.f(0.0);
-    let acc = k.var_f32(zero_f);
-    let zero = k.u(0);
-    k.for_(lid, hn_c, step, |k, i| {
+    let reg = retain && norm && h == 2048 && hc == 4;
+    let update = |k: &mut Kernel, i| {
         let at = k.iadd(base, i);
         let v = match input {
             HcIn::Keep => k.ld(hx, at),
@@ -122,15 +120,37 @@ fn hc_pre_impl(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool,
                 v
             }
         };
-        if norm {
-            let a = k.get(acc);
-            let sq = k.fma(v, v, a);
-            k.set(acc, sq);
+        (at,v)
+    };
+    let zero = k.u(0);
+    let zero_f = k.f(0.0);
+    let mut keep = Vec::new();
+    let sum = if reg {
+        // Preserve the lane sequence and FP32 FMA chain, retaining the eight
+        // residuals across the workgroup reduction for the normalization.
+        let mut acc = zero_f;
+        for j in 0..8 {
+            let offset = k.u(j * wg);
+            let i = k.iadd(lid, offset);
+            let (at,v) = update(&mut k,i);
+            acc = k.fma(v,v,acc);
+            keep.push((at,i,v));
         }
-    });
+        acc
+    } else {
+        let acc = k.var_f32(zero_f);
+        k.for_(lid, hn_c, step, |k, i| {
+            let (_,v) = update(k,i);
+            if norm {
+                let a = k.get(acc);
+                let sq = k.fma(v,v,a);
+                k.set(acc,sq);
+            }
+        });
+        k.get(acc)
+    };
     if norm {
-        let a = k.get(acc);
-        let ss = k.wg_reduce(a, scratch, false);
+        let ss = k.wg_reduce(sum, scratch, false);
         let inv_d = k.f(1.0 / h as f32);
         let e = k.f(eps);
         let m = k.fmul(ss, inv_d);
@@ -138,41 +158,48 @@ fn hc_pre_impl(hc: u32, h: u32, lowrank: u32, eps: f32, input: HcIn, norm: bool,
         let r = k.sqrt(m);
         let one = k.f(1.0);
         let inv = k.fdiv(one, r);
-        k.for_(lid, hn_c, step, |k, i| {
-            let at = k.iadd(base, i);
-            let v = k.ld(hx, at);
-            let wh = if rows.is_some() {
-                let wi = k.iadd(wbase, i);
-                k.ld(w, wi)
-            } else {
-                k.ld(w, at)
-            };
+        let normalize = |k: &mut Kernel, at, i, v| {
+            let wi = if rows.is_some() { k.iadd(wbase,i) } else { at };
+            let wh = k.ld(w, wi);
             let wf = k.half_to_f(wh);
-            let one = k.f(1.0);
-            let wf = k.fadd(wf, one);
-            let n = k.fmul(v, inv);
-            let o = k.fmul(n, wf);
+            let wf = k.fadd(wf,one);
+            let n = k.fmul(v,inv);
+            let o = k.fmul(n,wf);
             let b = k.f_to_half(o);
-            k.st(hn, at, b);
-        });
-        // `y_cur` zeroed by quarters, one a stream.
-        let part = k.u(h / hc);
-        let from = k.imul(s, part);
-        let from = match yb {
-            Some(yb) => k.iadd(yb, from),
-            None => from,
+            k.st(hn,at,b);
         };
-        let lid_from = k.iadd(from, lid);
-        let to = k.iadd(from, part);
-        k.for_(lid_from, to, step, |k, i| k.st(y_cur, i, zero));
+        if reg {
+            for (at,i,v) in keep {
+                normalize(&mut k,at,i,v);
+            }
+        } else {
+            k.for_(lid, hn_c, step, |k, i| {
+                let at = k.iadd(base,i);
+                let v = k.ld(hx,at);
+                normalize(k,at,i,v);
+            });
+        }
+        let part = k.u(h/hc);
+        let from = k.imul(s,part);
+        let from = if let Some(yb) = yb { k.iadd(yb,from) } else { from };
+        let lo = k.iadd(from,lid);
+        if reg {
+            let hi = k.iadd(lo,step);
+            k.st(y_cur,lo,zero);
+            k.st(y_cur,hi,zero);
+        } else {
+            let to = k.iadd(from,part);
+            k.for_(lo,to,step,|k,i| k.st(y_cur,i,zero));
+        }
     }
+    let suffix = if reg { "_reg8" } else { "" };
     let tag = match input {
         HcIn::Init => "init",
         HcIn::Inject => "inj",
         HcIn::Keep => "keep",
     };
     let rows_tag = rows.map_or(String::new(), |st| format!("_rows{st}"));
-    done(format!("hc_pre_{hc}x{h}_r{lowrank}_{tag}{}{rows_tag}", if norm { "" } else { "_nonorm" }), k, 6)
+    done(format!("hc_pre_{hc}x{h}_r{lowrank}_{tag}{}{rows_tag}{suffix}", if norm { "" } else { "_nonorm" }), k, 6)
 }
 
 /// [`hc_pre`] with `HcIn::Inject` and the norm over `parts` groups a stream (`q4.preparts`): each group sums the squares of

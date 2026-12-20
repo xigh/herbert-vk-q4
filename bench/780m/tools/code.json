@@ -1,0 +1,5 @@
+[
+ ["runs","Return only Python code, no markdown, imports, annotations or examples. Implement encode_runs(text) returning a list of (character, count) tuples for consecutive runs in a string. Implement decode_runs(runs) returning the original string and raising ValueError for any count <= 0. Both must handle empty input."],
+ ["merge","Write just Python code without markdown, imports, annotations or examples. Implement merge_intervals(intervals), where intervals is a list of (start, end) tuples of integers, in arbitrary order. Return a new sorted list of disjoint tuples merging intervals with a common endpoint or any overlap. Keep separated intervals separate. Do not mutate the input. Handle an empty input and nested intervals."],
+ ["search","Return Python code only. No markdown, imports, annotations, examples or library search functions. Write lower_bound(a, x), upper_bound(a, x), equal_range(a, x) for a sorted list a of integers. Use logarithmic time. equal_range returns a tuple of the two indices delimiting the half-open range of all occurrences, or the insertion point twice when absent. Handle empty lists and duplicates."]
+]

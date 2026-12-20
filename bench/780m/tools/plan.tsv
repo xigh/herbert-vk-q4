@@ -1,0 +1,13 @@
+module 256 3072
+module 1024 3072
+module 1792 1024
+module 2049 256
+module 2050 256
+module 2051 256
+module 2052 256
+module 4096 512
+module 32768 512
+module 65536 512
+module 200000 512
+ledger 384 3072
+module 256 3072

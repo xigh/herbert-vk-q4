@@ -198,6 +198,9 @@ pub struct Tuning {
     pub sdpa_qt: u32,
     /// Q fragments held in registers by the tensor-core attention (`sdpa.qreg`).
     pub sdpa_qreg: u32,
+    /// Storage width of the persistent Qwen4 attention cache.
+    pub kv_bits: u32,
+    pub kv_pair: u32,
     /// Gemma's tensor-core attention reads K and V fragments straight from the cache (`sdpa.direct`).
     pub sdpa_direct: u32,
     /// Gemma's direct tensor-core attention reads V from a transposed copy of the cache (`sdpa.vt`, default 0): the copy
@@ -334,7 +337,12 @@ pub struct Tuning {
     /// Qwen3.5 with the Q4_0 copies: the matrices kept in int8 per block of 32 instead (`weights.mix`, bits): 1 the head (the
     /// embedding with it when they are tied), 2 the DeltaNet's output projections, 4 the DeltaNet's `a`·`b` rows (their own int8
     /// copy, those columns of the fused Q4_0 projection computed again from it). 0 by default.
+    /// Qwen4-35B adds 128 for the HC mixers, 256 for the embedding, 512 for PLE K/V.
     pub weights_mix: u32,
+    pub weights_row8: u32,
+    pub weights_ex8: u32,
+    pub weights_refine: u32,
+    pub weights_expand: u32,
     /// Qwen3.5, the host's memory read by the device over the bus (herbert-cuda-q4's pistes 2 and 3, all off by default): the
     /// embedding's copy there (`weights.embed_host=1`; not with a tied head); the copies of the layers `weights.host_layers`
     /// (`N` or `last:N` the last N, `first:N`, `all`, a list `3,7,10-12`; empty: none) for their projections `weights.host_parts`
@@ -414,6 +422,29 @@ pub struct Tuning {
     /// `qwen3_5_moe` prefill: the block's experts on the grouped int8 GEMM over segments (`moe.seg`, default 1; 0: the grouped
     /// matvecs), its tile the large blocks' (`moe.segbig=1`, `gemm.s8k`) or the small ones' (0, `gemm.s8ksmall`).
     pub moe_seg: u32,
+    /// Segmented coop Q4 scheduling: 0 padded, 1 prefix, 2 tile map, 3 parallel scan + tile map.
+    pub moe_grid: u32,
+    pub moe_single: u32,
+    pub moe_wave: u32,
+    /// Optional segmented INT8 tile independent of the dense tile.
+    pub moe_s8t: u32,
+    pub moe_qax: u32,
+    pub moe_pack: u32,
+    pub moe_combine: u32,
+    pub moe_routewave: u32,
+    /// AMD wave32 WMMA, direct to registers. Width in 16-column fragments, plus 10 to retile.
+    pub moe_frag: u32,
+    pub moe_dfrag: u32,
+    pub moe_mfrag: u32,
+    /// Cold N widths for Gate+Up and Down. Add 100 for a 32-row threshold.
+    pub moe_cold: u32,
+    /// Read inputs indirectly (1), fuse SwiGLU (2), or both (3).
+    pub moe_direct: u32,
+    pub moe_tilepack: u32,
+    /// Opt in to the Qwen3.6 decode schedule with separate expert options.
+    pub moe_decode: u32,
+    /// One subgroup per expert instead of a single gathering workgroup.
+    pub moe_gather: u32,
     /// Qwen4: the QSA indexer past the dense positions (`qsa`, default 1; 0 bounds the capacity to them).
     pub qsa: u32,
     /// Qwen4's MTP: drafts per verification (`mtp.draft`, default 0: the MTP not loaded) and the vocabulary a draft is chosen
@@ -443,6 +474,8 @@ pub struct Tuning {
     pub qsa_rows: u32,
     /// Qwen4: rows a batch of the indexer's kernels in those blocks (`qsa.batch`, default 16).
     pub qsa_batch: u32,
+    /// Packed radix selection, retaining the original thresholds and tie order.
+    pub qsa_radix: u32,
     /// Qwen4: the sparse attention reads K and V through the selection where they are in the caches (`qsa.direct=1`), instead
     /// of over a gathered copy (`qsa_gather`, 0); the split decode attention with `sdpa.gq` only. Same values in the same order.
     /// Default 1 on Intel (the G31: same bits, prefill p4k +9.6 %, p8k +13.2 %), 0 elsewhere (AMD, NVIDIA: to be measured).
@@ -462,6 +495,8 @@ pub struct Tuning {
     pub ngram_threads: u32,
     /// Qwen4's prefill: `[down; inject]` of the mixers on the int8 GEMM over that many slices of K (`q4.dnsplitk`, 0/1: none).
     pub q4_dnsplitk: u32,
+    /// Retain the eight FP32 residuals per lane across the workgroup reduction.
+    pub q4_hcreg: u32,
     pub moe_seg_big: u32,
     /// `moe.seg=2`: the grouped GEMM on f16 cooperative matrices (`prefill::gemm_coop_q4`), its tile `moe.segt` (digits sgm, sgn,
     /// tm, tn, stage; default 42222).
@@ -777,6 +812,8 @@ impl Tuning {
             sdpa_bk: 32,
             sdpa_qt: 1,
             sdpa_qreg: 0,
+            kv_bits: 16,
+            kv_pair: 0,
             sdpa_direct: 0,
             sdpa_vt: 0,
             sdpa_dr: 1,
@@ -844,6 +881,10 @@ impl Tuning {
             gemm_s8_small: 1,
             weights_drop: 1,
             weights_mix: 0,
+            weights_row8: 0,
+            weights_ex8: 0,
+            weights_refine: 0,
+            weights_expand: 0,
             weights_embed_host: 0,
             weights_host_layers: String::new(),
             ple_ngram: String::new(),
@@ -868,6 +909,22 @@ impl Tuning {
             auto_sdpa: 1,
             moe_plan: 1,
             moe_seg: 1,
+            moe_grid: 0,
+            moe_single: 0,
+            moe_wave: 64,
+            moe_s8t: 0,
+            moe_qax: 3,
+            moe_pack: 0,
+            moe_combine: 0,
+            moe_routewave: 0,
+            moe_frag: 0,
+            moe_dfrag: 0,
+            moe_mfrag: 0,
+            moe_cold: 0,
+            moe_direct: 0,
+            moe_tilepack: 0,
+            moe_decode: 0,
+            moe_gather: 0,
             qsa: 1,
             mtp_draft: 0,
             mtp_vocab: 32768,
@@ -881,6 +938,7 @@ impl Tuning {
             mtp_min: 64,
             qsa_rows: 1,
             qsa_batch: 16,
+            qsa_radix: 0,
             qsa_direct: 0,
             qsa_fuse: 0,
             qsa_gq: 0,
@@ -888,6 +946,7 @@ impl Tuning {
             ple_pread: 1,
             ngram_threads: 32,
             q4_dnsplitk: 0,
+            q4_hcreg: 0,
             moe_seg_big: 0,
             moe_seg_tile: 24222,
             moe_seg_tile_small: 0,
@@ -1122,6 +1181,8 @@ impl Tuning {
                 "sdpa.bk" => self.sdpa_bk = n,
                 "sdpa.qt" => self.sdpa_qt = n,
                 "sdpa.qreg" => self.sdpa_qreg = n,
+                "kv.bits" => self.kv_bits = n,
+                "kv.pair" => self.kv_pair = n,
                 "sdpa.direct" => self.sdpa_direct = n,
                 "sdpa.vt" => self.sdpa_vt = n,
                 "sdpa.dr" => self.sdpa_dr = n.max(1),
@@ -1203,6 +1264,10 @@ impl Tuning {
                 "gemm.s8small" => self.gemm_s8_small = n,
                 "weights.drop" => self.weights_drop = n,
                 "weights.mix" => self.weights_mix = n,
+                "weights.row8" => self.weights_row8 = n,
+                "weights.ex8" => self.weights_ex8 = n,
+                "weights.refine" => self.weights_refine = n,
+                "weights.expand" => self.weights_expand = n,
                 "weights.embed_host" => self.weights_embed_host = n,
                 "weights.host_stage" => self.weights_host_stage = n,
                 "moe.cache" => self.moe_cache = n,
@@ -1225,6 +1290,22 @@ impl Tuning {
                 "auto.sdpa" => self.auto_sdpa = n,
                 "moe.plan" => self.moe_plan = n,
                 "moe.seg" => self.moe_seg = n,
+                "moe.grid" => self.moe_grid = n,
+                "moe.single" => self.moe_single = n,
+                "moe.wave" => self.moe_wave = n,
+                "moe.s8t" => self.moe_s8t = n,
+                "moe.qax" => self.moe_qax = n,
+                "moe.pack" => self.moe_pack = n,
+                "moe.combine" => self.moe_combine = n,
+                "moe.routewave" => self.moe_routewave = n,
+                "moe.frag" => self.moe_frag = n,
+                "moe.dfrag" => self.moe_dfrag = n,
+                "moe.mfrag" => self.moe_mfrag = n,
+                "moe.cold" => self.moe_cold = n,
+                "moe.direct" => self.moe_direct = n,
+                "moe.tilepack" => self.moe_tilepack = n,
+                "moe.decode" => self.moe_decode = n,
+                "moe.gather" => self.moe_gather = n,
                 "qsa" => self.qsa = n,
                 "mtp.draft" => self.mtp_draft = n,
                 "mtp.vocab" => self.mtp_vocab = n,
@@ -1237,6 +1318,7 @@ impl Tuning {
                 "mtp.inline" => self.mtp_inline = n,
                 "mtp.min" => self.mtp_min = n,
                 "qsa.rows" => self.qsa_rows = n,
+                "qsa.radix" => self.qsa_radix = n,
                 "qsa.batch" => self.qsa_batch = n.max(1),
                 "qsa.direct" => self.qsa_direct = n,
                 "qsa.fuse" => self.qsa_fuse = n,
@@ -1245,6 +1327,7 @@ impl Tuning {
                 "ple.pread" => self.ple_pread = n,
                 "ngram.threads" => self.ngram_threads = n.max(1),
                 "q4.dnsplitk" => self.q4_dnsplitk = n,
+                "q4.hcreg" => self.q4_hcreg = n,
                 "moe.segbig" => self.moe_seg_big = n,
                 "moe.segt" => self.moe_seg_tile = n,
                 "moe.segts" => self.moe_seg_tile_small = n,
@@ -1471,7 +1554,7 @@ impl Tuning {
     /// One line for the log, in `--tune` syntax.
     pub fn summary(&self) -> String {
         format!(
-            "wave={} matvec.wave={} matvec.rows={} prefill.block={} prefill.split={} rec.slices={} rec.cols={} sdpa.split={} sdpa.prefill={} rec.chunk={} rec.pcols={} rec.pslices={} rec.vec={} rec.stage={} rec.pair={} conv.cols={} proj.pad={} prefill.pipe={} sdpa.bq={} sdpa.bk={} sdpa.qt={} sdpa.qreg={} sdpa.direct={} sdpa.hg={} sdpa.lazy={} sdpa.pre={} rows.fuse={} sdpa.alias={} sdpa.fine={} gate.res={} gemm.gelu={} gemm.gelunt={} gemm={} gemm.wave={} gemm.mt={} gemm.nt={} gemm.kt={} gemm.tm={} gemm.tn={} gemm.sgm={} gemm.sgn={} gemm.stage={} gemm.simt={} gemm.simtk={} gemm.simtr={} gemm.mfirst={} gemm.shapes={} gemm.pack={} gemm.direct={} gemm.h16={} weights.local={} weights.ro={} fuse.norm={} fuse.swiglu={} fuse.dn={} host.poll={} copy.logits={} state={}",
+            "wave={} matvec.wave={} matvec.rows={} prefill.block={} prefill.split={} rec.slices={} rec.cols={} sdpa.split={} sdpa.prefill={} rec.chunk={} rec.pcols={} rec.pslices={} rec.vec={} rec.stage={} rec.pair={} conv.cols={} proj.pad={} prefill.pipe={} sdpa.bq={} sdpa.bk={} sdpa.qt={} sdpa.qreg={} kv.bits={} kv.pair={} sdpa.direct={} sdpa.hg={} sdpa.lazy={} sdpa.pre={} rows.fuse={} sdpa.alias={} sdpa.fine={} gate.res={} gemm.gelu={} gemm.gelunt={} gemm={} gemm.wave={} gemm.mt={} gemm.nt={} gemm.kt={} gemm.tm={} gemm.tn={} gemm.sgm={} gemm.sgn={} gemm.stage={} gemm.simt={} gemm.simtk={} gemm.simtr={} gemm.mfirst={} gemm.shapes={} gemm.pack={} gemm.direct={} gemm.h16={} weights.local={} weights.ro={} fuse.norm={} fuse.swiglu={} fuse.dn={} host.poll={} copy.logits={} state={}",
             self.wave,
             self.matvec_wave,
             self.matvec_rows,
@@ -1494,6 +1577,8 @@ impl Tuning {
             self.sdpa_bk,
             self.sdpa_qt,
             self.sdpa_qreg,
+            self.kv_bits,
+            self.kv_pair,
             self.sdpa_direct,
             self.sdpa_hg,
             self.sdpa_lazy,

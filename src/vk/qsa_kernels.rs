@@ -345,6 +345,13 @@ pub fn qsa_score(s: QsaShape, sg: u32, batch: Option<u32>) -> Emitted {
 /// `batch` (`gmax` as [`qsa_score`]'s): groups `rows`, row `g` its state, scores row, positions `[rows][seen + 16]` and
 /// `state_g` `[rows][4]`.
 pub fn qsa_select(s: QsaShape, sg: u32, batch: Option<u32>) -> Emitted {
+    select_radix(s, sg, batch, false)
+}
+
+/// Alternate nibble search for 32- and 64-lane waves. The caller checks
+/// that a subgroup's strided share fits in each packed 16-bit counter.
+pub(super) fn select_radix(s: QsaShape, sg: u32, batch: Option<u32>, packed: bool) -> Emitted {
+    assert!(!packed || matches!(sg, 32 | 64));
     let wg = 1024u32;
     let mut k = Kernel::new(wg, sg);
     let state = k.buffer(0, Elem::U32);
@@ -354,7 +361,7 @@ pub fn qsa_select(s: QsaShape, sg: u32, batch: Option<u32>) -> Emitted {
     let scratch = k.shared(k.subgroups() + 1, true);
     let kept_sh = k.shared(s.kept(), false);
     let scan_sh = k.shared(k.subgroups() + 1, false);
-    let cand_sh = k.shared(16 * k.subgroups() + 16, true);
+    let cand_sh = k.shared((if packed { 8 } else { 16 }) * k.subgroups() + 16, !packed);
     let lid = k.local_id();
     let one = k.u(1);
     let zero_u = k.u(0);
@@ -399,67 +406,153 @@ pub fn qsa_select(s: QsaShape, sg: u32, batch: Option<u32>) -> Emitted {
         let nsg = k.subgroups();
         let sgid = k.subgroup_id();
         let lane = k.lane();
-        for shift in (0..8u32).rev().map(|i| 4 * i) {
-            let a = k.get(ans);
-            let cands: Vec<u32> = (1..16u32).map(|j| {
-                let jc = k.u(j << shift);
-                k.or(a, jc)
-            }).collect();
-            let cnt: Vec<_> = (0..15).map(|_| k.var_f32(zero_f)).collect();
-            k.for_(lid, groups, wgc, |k, g| {
-                let ga = k.iadd(sbase, g);
-                let v = k.ld(sc, ga);
-                let b = k.f_to_bits(v);
-                let one_f = k.f(1.0);
-                for j in 0..15 {
-                    let below = k.ult(b, cands[j]);
-                    let add = k.select_f(below, zero_f, one_f);
-                    let c = k.get(cnt[j]);
-                    let c = k.fadd(c, add);
-                    k.set(cnt[j], c);
-                }
-            });
-            let first_lane = k.ieq(lane, zero_u);
-            for j in 0..15u32 {
-                let c = k.get(cnt[j as usize]);
-                let r = k.sg_fadd(c);
-                let at = k.u(j * nsg);
-                let at = k.iadd(at, sgid);
-                k.if_(first_lane, |k| k.sst(cand_sh, at, r));
-            }
-            k.barrier();
+        if packed {
+            // Packed unsigned comparisons. Both halves are reduced within
+            // a wave, then split BEFORE summing across waves.
+            let eight = k.u(8);
+            let sixteen = k.u(16);
+            let mask = k.u(65535);
+            let high = k.u(65536);
             let fifteen = k.u(15);
-            let mine = k.ult(lid, fifteen);
-            k.if_(mine, |k| {
-                let acc = k.var_f32(zero_f);
-                let nc = k.u(nsg);
-                let one = k.u(1);
-                let base = k.imul(lid, nc);
-                k.for_(zero_u, nc, one, |k, q| {
-                    let at = k.iadd(base, q);
-                    let x = k.sld(cand_sh, at);
-                    let y = k.get(acc);
-                    let y = k.fadd(y, x);
-                    k.set(acc, y);
+            let last = k.u(28);
+            let votes = k.u(8 * nsg);
+            let waves = k.u(nsg);
+            let two = k.u(2);
+            let first = k.ieq(lane, zero_u);
+            k.for_(zero_u, eight, one, |k, pass| {
+                let step = k.imul(pass, four);
+                let shift = k.isub(last, step);
+                let a = k.get(ans);
+                let prefix = k.shr(a, shift);
+                let cands: Vec<_> = (1..=15).map(|j| {
+                    let ix = k.u(j);
+                    k.or(prefix, ix)
+                }).collect();
+                let sums: Vec<_> = (0..8).map(|_| k.var_u32(zero_u)).collect();
+                k.for_(lid, groups, wgc, |k, g| {
+                    let at = k.iadd(sbase, g);
+                    let x = k.ld(sc, at);
+                    let x = k.f_to_bits(x);
+                    let x = k.shr(x, shift);
+                    for (j, &acc) in sums.iter().enumerate() {
+                        let lo = k.ult(x, cands[2*j]);
+                        let mut add = k.select_u(lo, zero_u, one);
+                        if j < 7 {
+                            let hi = k.ult(x, cands[2*j+1]);
+                            let hi = k.select_u(hi, zero_u, high);
+                            add = k.or(add, hi);
+                        }
+                        let v = k.get(acc);
+                        let v = k.iadd(v, add);
+                        k.set(acc, v);
+                    }
                 });
-                let y = k.get(acc);
-                let at = k.u(15 * nsg);
-                let at = k.iadd(at, lid);
-                k.sst(cand_sh, at, y);
+                for (j, &acc) in sums.iter().enumerate() {
+                    let v = k.get(acc);
+                    let v = k.sg_sum_u32(v, false);
+                    let col = k.u(j as u32 * nsg);
+                    let at = k.iadd(col, sgid);
+                    k.if_(first, |k| k.sst(cand_sh, at, v));
+                }
+                k.barrier();
+                // One wave per candidate. Extra lanes and waves cast zero.
+                let mine = k.ult(sgid, fifteen);
+                k.if_(mine, |k| {
+                    let pair = k.udiv(sgid, two);
+                    let base = k.imul(pair, waves);
+                    let col = k.umod(lane, waves);
+                    let at = k.iadd(base, col);
+                    let v = k.sld(cand_sh, at);
+                    let odd = k.and(sgid, one);
+                    let offset = k.imul(odd, sixteen);
+                    let v = k.shr(v, offset);
+                    let v = k.and(v, mask);
+                    let valid = k.ult(lane, waves);
+                    let v = k.select_u(valid, v, zero_u);
+                    let total = k.sg_sum_u32(v, false);
+                    let below = k.ult(total, kept);
+                    let vote = k.select_u(below, zero_u, one);
+                    let at = k.iadd(votes, sgid);
+                    k.if_(first, |k| k.sst(cand_sh, at, vote));
+                });
+                k.barrier();
+                let valid = k.ult(lane, fifteen);
+                let i = k.select_u(valid, lane, zero_u);
+                let at = k.iadd(votes, i);
+                let v = k.sld(cand_sh, at);
+                let v = k.select_u(valid, v, zero_u);
+                // Candidate counts are monotonic. The number of successes
+                // is the digit of the largest passing candidate.
+                let digit = k.sg_sum_u32(v, false);
+                let bits = k.shl(digit, shift);
+                let next = k.or(a, bits);
+                k.set(ans, next);
+                // The next pass writes a disjoint region until the first
+                // barrier. The last pass also uses disjoint scan storage.
             });
-            k.barrier();
-            // The largest candidate whose count reaches `kept` (the counts fall as the candidates grow).
-            let mut na = a;
-            for j in 0..15u32 {
-                let at = k.u(15 * nsg + j);
-                let c = k.sld(cand_sh, at);
-                let enough = k.fgt(c, kept_f);
-                let eq = k.feq(c, kept_f);
-                let ok = k.lor(enough, eq);
-                na = k.select_u(ok, cands[j as usize], na);
+        } else {
+            for shift in (0..8u32).rev().map(|i| 4 * i) {
+                let a = k.get(ans);
+                let cands: Vec<u32> = (1..16u32).map(|j| {
+                    let jc = k.u(j << shift);
+                    k.or(a, jc)
+                }).collect();
+                let cnt: Vec<_> = (0..15).map(|_| k.var_f32(zero_f)).collect();
+                k.for_(lid, groups, wgc, |k, g| {
+                    let ga = k.iadd(sbase, g);
+                    let v = k.ld(sc, ga);
+                    let b = k.f_to_bits(v);
+                    let one_f = k.f(1.0);
+                    for j in 0..15 {
+                        let below = k.ult(b, cands[j]);
+                        let add = k.select_f(below, zero_f, one_f);
+                        let c = k.get(cnt[j]);
+                        let c = k.fadd(c, add);
+                        k.set(cnt[j], c);
+                    }
+                });
+                let first_lane = k.ieq(lane, zero_u);
+                for j in 0..15u32 {
+                    let c = k.get(cnt[j as usize]);
+                    let r = k.sg_fadd(c);
+                    let at = k.u(j * nsg);
+                    let at = k.iadd(at, sgid);
+                    k.if_(first_lane, |k| k.sst(cand_sh, at, r));
+                }
+                k.barrier();
+                let fifteen = k.u(15);
+                let mine = k.ult(lid, fifteen);
+                k.if_(mine, |k| {
+                    let acc = k.var_f32(zero_f);
+                    let nc = k.u(nsg);
+                    let one = k.u(1);
+                    let base = k.imul(lid, nc);
+                    k.for_(zero_u, nc, one, |k, q| {
+                        let at = k.iadd(base, q);
+                        let x = k.sld(cand_sh, at);
+                        let y = k.get(acc);
+                        let y = k.fadd(y, x);
+                        k.set(acc, y);
+                    });
+                    let y = k.get(acc);
+                    let at = k.u(15 * nsg);
+                    let at = k.iadd(at, lid);
+                    k.sst(cand_sh, at, y);
+                });
+                k.barrier();
+                // The largest candidate whose count reaches `kept` (the counts fall as the candidates grow).
+                let mut na = a;
+                for j in 0..15u32 {
+                    let at = k.u(15 * nsg + j);
+                    let c = k.sld(cand_sh, at);
+                    let enough = k.fgt(c, kept_f);
+                    let eq = k.feq(c, kept_f);
+                    let ok = k.lor(enough, eq);
+                    na = k.select_u(ok, cands[j as usize], na);
+                }
+                k.set(ans, na);
+                k.barrier();
             }
-            k.set(ans, na);
-            k.barrier();
         }
         // The kept groups in order: above the threshold, then at it while room remains (the lowest first), by chunks of the
         // workgroup's width, each lane's place an exclusive prefix count over the chunk.
@@ -543,7 +636,8 @@ pub fn qsa_select(s: QsaShape, sg: u32, batch: Option<u32>) -> Emitted {
             k.st(sg_out, at, x);
         }
     });
-    done(format!("qsa_select_k{}c{}{}", s.kept(), s.compress, batch.map_or(String::new(), |g| format!("_b{g}"))), k, 4)
+    let tag = if packed { "_packed" } else { "" };
+    done(format!("qsa_select{tag}_k{}c{}{}", s.kept(), s.compress, batch.map_or(String::new(), |g| format!("_b{g}"))), k, 4)
 }
 
 /// The K and V rows of the selected positions (`sel`, `state_g[1] + 1` of them) out of the caches (`[kv_head][capacity][hd]`
@@ -661,4 +755,26 @@ fn wg_excl_scan(k: &mut Kernel, v: u32, sh: crate::spv::Shared) -> (u32, u32) {
     k.barrier();
     let a = k.get(acc);
     (k.iadd(a, ex_sg), k.get(total))
+}
+
+#[test]
+fn qwen4_radix_variants() {
+    let shape = QsaShape { nq: 4, hd: 128, compress: 4, budget: 2048, rotary: 64, eps: 1e-6 };
+    let mut names = std::collections::BTreeSet::new();
+    for wave in [32, 64] {
+        for batch in [None, Some(2048), Some(65536)] {
+            for packed in [false, true] {
+                let m = select_radix(shape, wave, batch, packed);
+                assert_eq!(m.words.first(), Some(&0x07230203));
+                assert!(names.insert(m.name.clone()));
+                if let Some(dir) = std::env::var_os("Q4_VALIDATE_DIR") {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    let bytes: Vec<u8> = m.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let file = std::path::Path::new(&dir).join(format!("{}.spv", m.name));
+                    std::fs::write(file, bytes).unwrap();
+                }
+            }
+        }
+    }
+    assert_eq!(names.len(), 12);
 }

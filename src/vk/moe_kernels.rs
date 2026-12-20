@@ -1626,3 +1626,243 @@ mod tests {
         assert_eq!(plan_experts(30, 128, 8, stack, 10 * gib, 0, 1024, 1.0), None);
     }
 }
+
+/// Two simultaneous exclusive scans. Low 16 bits count rows, high 16 bits
+/// count tiles. One wave per contiguous slice, no storage-buffer readback.
+pub fn segments_scan(experts: u32, stride: u32, sg: u32, tile_m: u32) -> Emitted {
+    assert!(experts.is_multiple_of(sg) && experts / sg <= sg && tile_m != 0);
+    // Qwen3.6 takes eight routes. The two counts must not carry into each other.
+    assert!(stride <= 8191);
+    let mut k = Kernel::new(experts, sg);
+    let lists = k.buffer(0, Elem::U32);
+    let segs = k.buffer(1, Elem::U32);
+    let pos = k.buffer(2, Elem::U32);
+    let sums = k.shared(experts / sg, false);
+    let sid = k.subgroup_id();
+    let lane = k.lane();
+    let wave = k.u(sg);
+    let base = k.imul(sid, wave);
+    let e = k.iadd(base, lane);
+    let cnt = k.ld(lists, e);
+    let zero = k.u(0);
+    let one = k.u(1);
+    let extra = k.u(tile_m-1);
+    let bm = k.u(tile_m);
+    let plus = k.iadd(cnt, extra);
+    let tiles = k.udiv(plus,bm);
+    let pack = k.u(65536);
+    let high = k.imul(tiles,pack);
+    let val = k.iadd(cnt,high);
+    let prefix = k.sg_sum_u32(val,true);
+    let end = k.iadd(prefix,val);
+    let last = k.u(sg-1);
+    let write = k.ieq(lane,last);
+    k.if_(write, |k| k.sst(sums,sid,end));
+    k.barrier_slm();
+    let mut total = prefix;
+    for i in 0..experts/sg-1 {
+        let ix = k.u(i);
+        let earlier = k.ult(ix,sid);
+        let s = k.sld(sums,ix);
+        let v = k.select_u(earlier,s,zero);
+        total = k.iadd(total,v);
+    }
+    let off = k.umod(total,pack);
+    let begin = k.udiv(total,pack);
+    let finish = k.iadd(begin,tiles);
+    let ec = k.u(experts);
+    let ci = k.iadd(e,ec);
+    let ti = k.iadd(ci,ec);
+    k.st(segs,e,off);
+    k.st(segs,ci,cnt);
+    k.st(segs,ti,finish);
+    let map = k.u(3 * experts);
+    let two = k.u(2);
+    k.for_(begin,finish,one,|k,t|{
+        let at = k.imul(t,two);
+        let at = k.iadd(map,at);
+        let next = k.iadd(at,one);
+        let row = k.isub(t,begin);
+        k.st(segs,at,e);
+        k.st(segs,next,row);
+    });
+    let sc = k.u(stride);
+    let lb = k.imul(e,sc);
+    let lb = k.iadd(ec,lb);
+    k.for_(zero,cnt,one,|k,p|{
+        let at=k.iadd(lb,p);
+        let pair=k.ld(lists,at);
+        let row=k.iadd(off,p);
+        k.st(pos,pair,row);
+    });
+    done(format!("moe_scan_{experts}_s{stride}_t{tile_m}"), k, 3)
+}
+
+/// A group per (token, expert) pair. Copy eight halfs or sixteen bytes per lane.
+/// The blockwise scale layout remains [row/16][block][row%16].
+pub fn q36_pack_vec(d: u32, top_k: u32, sg: u32, bytes: bool) -> Emitted {
+    let wg = 128;
+    let mut k = Kernel::new(wg, sg);
+    let x = k.buffer(0, Elem::UVec4);
+    let pos = k.buffer(1, Elem::U32);
+    let xp = k.buffer(2, Elem::UVec4);
+    let scales = bytes.then(|| (k.buffer(3, Elem::F32), k.buffer(4, Elem::F32)));
+    let pair = k.flat_group();
+    let lid = k.local_id();
+    let kk = k.u(top_k);
+    let row = k.udiv(pair, kk);
+    let dst = k.ld(pos, pair);
+    let dc = k.u(d / if bytes { 16 } else { 8 });
+    let step = k.u(wg);
+    let sb = k.imul(row, dc);
+    let db = k.imul(dst, dc);
+    k.for_(lid, dc, step, |k, i| {
+        let a = k.iadd(sb, i);
+        let v = k.ld(x, a);
+        let b = k.iadd(db, i);
+        k.st(xp, b, v);
+    });
+    if let Some((xs, out)) = scales {
+        let blocks = k.u(d / 32);
+        let c16 = k.u(16);
+        let scale = |k: &mut Kernel, r| {
+            let chunk = k.udiv(r, c16);
+            let start = k.imul(chunk, blocks);
+            let start = k.imul(start, c16);
+            let inner = k.umod(r, c16);
+            k.iadd(start, inner)
+        };
+        let src = scale(&mut k, row);
+        let dst = scale(&mut k, dst);
+        k.for_(lid, blocks, step, |k, b| {
+            let b16 = k.imul(b, c16);
+            let a = k.iadd(src, b16);
+            let v = k.ld(xs, a);
+            let b = k.iadd(dst, b16);
+            k.st(out, b, v);
+        });
+    }
+    done(format!("q36_pack_v_{}_k{top_k}_{d}", if bytes { 8 } else { 16 }), k, if bytes { 5 } else { 3 })
+}
+
+/// Quantize a token once and scatter to all of its experts in one dispatch.
+/// The expression and rounding match quant_blocks_u8 exactly.
+pub fn q36_scatter(d: u32, top_k: u32, sg: u32) -> Emitted {
+    assert!(sg >= 32 && d.is_multiple_of(WG));
+    let mut k = Kernel::new(WG, sg);
+    let x = k.buffer(0, Elem::U16);
+    let pos = k.buffer(1, Elem::U32);
+    let xq = k.buffer(2, Elem::U8);
+    let xs = k.buffer(3, Elem::F32);
+    let row = k.flat_group();
+    let lid = k.local_id();
+    let dc = k.u(d);
+    let step = k.u(WG);
+    let base = k.imul(row, dc);
+    let kk = k.u(top_k);
+    let pair = k.imul(row, kk);
+    let c16 = k.u(16);
+    let c32 = k.u(32);
+    let c0 = k.u(0);
+    let lane = k.umod(lid, c32);
+    let first = k.ieq(lane, c0);
+    let stride = k.u(d / 2);
+    let mut targets = Vec::new();
+    for slot in 0..top_k {
+        let s = k.u(slot);
+        let a = k.iadd(pair, s);
+        let r = k.ld(pos, a);
+        let chunk = k.udiv(r, c16);
+        let outer = k.imul(chunk, stride);
+        let inner = k.umod(r, c16);
+        targets.push((k.imul(r, dc), k.iadd(outer, inner)));
+    }
+    let tiny = k.f(1e-30);
+    let c127 = k.f(127.0);
+    let half = k.f(128.5);
+    k.for_(lid, dc, step, |k, i| {
+        let at = k.iadd(base, i);
+        let h = k.ld(x, at);
+        let f = k.half_to_f(h);
+        let nf = k.fneg(f);
+        let a = k.fmax(f, nf);
+        let m = if sg == 32 { k.sg_fmax(a) } else { k.sg_fmax_clustered(a, 32) };
+        let m2 = k.fmax(m, tiny);
+        let inv = k.fdiv(c127, m2);
+        let sc = k.fma(f, inv, half);
+        let byte = k.f2u(sc);
+        for &(dst, _) in &targets {
+            let at = k.iadd(dst, i);
+            k.st(xq, at, byte);
+        }
+        k.if_(first, |k| {
+            let b = k.udiv(i, c32);
+            let b16 = k.imul(b, c16);
+            let scale = k.fdiv(m, c127);
+            for &(_, dst) in &targets {
+                let at = k.iadd(dst, b16);
+                k.st(xs, at, scale);
+            }
+        });
+    });
+    done(format!("q36_scatter_{d}_k{top_k}"), k, 4)
+}
+
+/// Weighted sum over the packed rows, two FP16 values per arithmetic
+/// instruction. Every product and every partial sum keeps its own rounding.
+/// Input probabilities have already been rounded to half by route_qwen.
+pub fn q36_combine(d: u32, top_k: u32, sg: u32, width: u32) -> Emitted {
+    assert!(matches!(width, 2 | 8) && d.is_multiple_of(WG * width));
+    let mut k = Kernel::new(WG, sg);
+    let elem = if width == 8 { Elem::UVec4 } else { Elem::U32 };
+    let y = k.buffer(0, elem);
+    let route = k.buffer(1, Elem::U32);
+    let out = k.buffer(2, elem);
+    let pos = k.buffer(3, Elem::U32);
+    let g = k.flat_group();
+    let per = k.u(d / (WG * width));
+    let row = k.udiv(g, per);
+    let b = k.umod(g, per);
+    let lid = k.local_id();
+    let wgc = k.u(WG);
+    let i = k.imul(b, wgc);
+    let i = k.iadd(i, lid);
+    let dc = k.u(d / width);
+    let kk = k.u(top_k);
+    let two_k = k.u(2 * top_k);
+    let base = k.imul(row, two_k);
+    let pb = k.imul(row, kk);
+    let sixteen = k.u(16);
+    let mut acc = [k.h2_zero(); 4];
+    for s in 0..top_k {
+        let sc = k.u(s);
+        let pi = k.iadd(pb, sc);
+        let prow = k.ld(pos, pi);
+        let at = k.imul(prow, dc);
+        let at = k.iadd(at, i);
+        let value = k.ld(y, at);
+        let wo = k.u(top_k + s);
+        let wa = k.iadd(base, wo);
+        let wb = k.ld(route, wa);
+        let wf = k.bits_to_f(wb);
+        let h = k.f_to_half(wf);
+        let hi = k.shl(h, sixteen);
+        let pair = k.or(h, hi);
+        let w = k.h2_from_bits(pair);
+        for j in 0..width / 2 {
+            let v = if width == 2 { value } else { k.comp(value, j) };
+            let v = k.h2_from_bits(v);
+            let prod = k.h2_mul(v, w);
+            let prod = k.no_contract(prod);
+            acc[j as usize] = k.h2_add_rounded(acc[j as usize], prod);
+        }
+    }
+    let base = k.imul(row, dc);
+    let at = k.iadd(base, i);
+    let value = if width == 2 { k.h2_bits(acc[0]) } else {
+        let words = acc.map(|v| k.h2_bits(v));
+        k.uvec4(words)
+    };
+    k.st(out, at, value);
+    done(format!("q36_combine_{d}_k{top_k}_v{width}"), k, 4)
+}

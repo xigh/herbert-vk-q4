@@ -1792,6 +1792,10 @@ pub fn qk_rope_append_rows(s: AttnShape, sg: u32) -> Emitted {
 /// and V still appended at `pos + row` (Qwen3's encoders, a batch of inputs in one block; [`super::fatc::sdpa_tc`] with `seg`
 /// keeps each row to its input's keys).
 pub fn qk_rope_append_rows_seg(s: AttnShape, sg: u32, seg: bool) -> Emitted {
+    qk_rope_append_rows_seg_format(s, sg, seg, super::kv8::Layout::Fp16)
+}
+
+pub(super) fn qk_rope_append_rows_seg_format(s: AttnShape, sg: u32, seg: bool, layout: super::kv8::Layout) -> Emitted {
     let hd = s.head_dim;
     let half = s.rotary / 2;
     let per = s.heads + 2 * s.kv_heads;
@@ -1912,7 +1916,7 @@ pub fn qk_rope_append_rows_seg(s: AttnShape, sg: u32, seg: bool) -> Emitted {
                     let pr = k.imul(p, hdc);
                     let a = k.iadd(base, pr);
                     let a = k.iadd(a, lid);
-                    k.st(kc, a, b);
+                    if layout.compact() { super::kv8::append(k, kc, a, b, layout); } else { k.st(kc, a, b); }
                 },
             );
         },
@@ -1937,10 +1941,11 @@ pub fn qk_rope_append_rows_seg(s: AttnShape, sg: u32, seg: bool) -> Emitted {
             let pr = k.imul(p, hdc);
             let a = k.iadd(base, pr);
             let a = k.iadd(a, lid);
-            k.st(vc, a, v);
+            if layout.compact() { super::kv8::append(k, vc, a, v, layout); } else { k.st(vc, a, v); }
         },
     );
-    done(format!("qk_rope_append_rows_h{}kv{}d{}{}{}", s.heads, s.kv_heads, hd, s.tag(), if seg { "_seg" } else { "" }), k, if seg { 9 } else { 8 })
+    let suffix = layout.suffix();
+    done(format!("qk_rope_append_rows_h{}kv{}d{}{}{}{suffix}", s.heads, s.kv_heads, hd, s.tag(), if seg { "_seg" } else { "" }), k, if seg { 9 } else { 8 })
 }
 
 /// Causal attention of every row, one group per (row, head) over the
@@ -4888,7 +4893,15 @@ fn tile_banded(k: &mut Kernel, g: Word, m: Word, bm: u32, n_tiles: u32, order: u
 /// [`gemm_q4_khr_seg`] with its operands laid out as `mem` says. Packed operands exclude `seg` and int8 weights.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_q4_khr_mem(kdim: u32, n: u32, out: Out, sg: u32, sgm: u32, sgn: u32, tm: u32, tn: u32, ks: u32, stages: u32, m_first: bool, abl: u32, tile: (u32, u32), ax: u32, rs: u32, w8: bool, seg: u32, mem: GemmMem) -> Emitted {
-    assert!(mem == GemmMem::default() || (seg == 0 && !w8), "q4 KHR GEMM: packed operands with segments or int8 weights");
+    gemm_q4_khr_mapped(kdim,n,out,sg,sgm,sgn,tm,tn,ks,stages,m_first,abl,tile,ax,rs,w8,seg,mem,false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_q4_khr_mapped(kdim: u32, n: u32, out: Out, sg: u32, sgm: u32, sgn: u32, tm: u32, tn: u32, ks: u32, stages: u32, m_first: bool, abl: u32, tile: (u32, u32), ax: u32, rs: u32, w8: bool, seg: u32, mem: GemmMem, mapped: bool) -> Emitted {
+    // Only the weight rows (wn0, including the expert) are tiled.
+    // The activation row offsets need not be multiples of the M tile.
+    let tiled_seg = mapped && mem.w && mem.s && !mem.x && mem.order == 0 && mem.split == 0;
+    assert!(mem == GemmMem::default() || (!w8 && (seg == 0 || tiled_seg)), "q4 KHR GEMM: invalid segmented memory layout");
     let split = mem.split.max(1);
     assert!(kdim.is_multiple_of(split * 32 * ks), "q4 KHR GEMM: K {kdim} in {split} slices of whole stages");
     let klen = kdim / split;
@@ -4951,6 +4964,41 @@ pub fn gemm_q4_khr_mem(kdim: u32, n: u32, out: Out, sg: u32, sgm: u32, sgn: u32,
             let m0 = k.imul(gm, bmc);
             let n0 = k.imul(gn, bnc);
             (m, m0, n0, n0)
+        }
+        Some(sb) if mapped => {
+            // The row tile table is shared between Gate+Up and Down.
+            let nt = k.u(n / bn);
+            let tile = k.udiv(g, nt);
+            let gn = k.umod(g, nt);
+            let last = k.u(3 * seg - 1);
+            let total = k.ld(sb, last);
+            let valid = k.ult(tile, total);
+            let zero = k.u(0);
+            let one = k.u(1);
+            let outside = k.select_u(valid, zero, one);
+            let gone = k.ieq(outside, one);
+            k.return_if(gone);
+            let table = k.u(3 * seg);
+            let two = k.u(2);
+            let pair = k.imul(tile, two);
+            let at = k.iadd(pair, table);
+            let e = k.ld(sb, at);
+            let next = k.iadd(at, one);
+            let gm = k.ld(sb, next);
+            let off = k.ld(sb, e);
+            let sc = k.u(seg);
+            let ci = k.iadd(sc, e);
+            let count = k.ld(sb, ci);
+            let end = k.iadd(off, count);
+            let bm0 = k.u(bm);
+            let bn0 = k.u(bn);
+            let r = k.imul(gm, bm0);
+            let m0 = k.iadd(off, r);
+            let n0 = k.imul(gn, bn0);
+            let nc = k.u(n);
+            let w = k.imul(e, nc);
+            let wn0 = k.iadd(w, n0);
+            (end, m0, n0, wn0)
         }
         Some(sb) => {
             // Segment, row tile, column tile; the rows absolute in the packed X and Y, the weights' rows past the segment's expert.
@@ -5728,7 +5776,7 @@ pub fn gemm_q4_khr_mem(kdim: u32, n: u32, out: Out, sg: u32, sgm: u32, sgn: u32,
         }
     }
     let tag = format!("{}{}{}{}{}", if w8 { "_w8" } else { "" }, if !ax { String::new() } else if axg == 1 { "_ax".into() } else { format!("_ax{}", 32 * axg) }, if rs != 0 { format!("_rs{rs}") } else { String::new() }, if abl != 0 { format!("_abl{abl}") } else { String::new() }, out_tag(out));
-    let tag = if seg > 0 { format!("{tag}_seg{seg}") } else { tag };
+    let tag = if mapped { format!("{tag}_seg{seg}_map") } else if seg > 0 { format!("{tag}_seg{seg}") } else { tag };
     done(format!("gemm_q4khr_{kdim}x{n}_{sgm}x{sgn}_{tm}x{tn}_k{ks}s{stages}_r{rt}{}{tag}", if m_first { "_mf" } else { "" }) + &mem.tag(), k, 6 + (seg > 0) as u32)
 }
 
