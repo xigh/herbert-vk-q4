@@ -1,0 +1,30 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,gl_MatrixUse##U>
+layout(local_size_x=32) in;
+layout(binding=0) readonly buffer Input { uvec4 data[]; };
+layout(binding=1) writeonly buffer Output { float sums[]; };
+layout(push_constant) uniform Params {uint n;};
+void main(){
+    MAT(float16_t,A) a[4];
+    MAT(float16_t,B) b[4];
+    for(uint i=0;i<4;i++){
+        coopMatLoad(a[i],data,i*32,2,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b[i],data,(4+i)*32,2,gl_CooperativeMatrixLayoutColumnMajor);
+    }
+    MAT(float,Accumulator) acc[CHAINS];
+    for(uint i=0;i<CHAINS;i++) acc[i]=MAT(float,Accumulator)(float(i));
+    // START
+    for(uint step=0;step<n;step+=UNROLL){
+        // PRODUCTS
+    }
+    // STOP
+    float sum=0.;
+    for(uint i=0;i<CHAINS;i++)
+        for(uint j=0;j<acc[i].length();j++) sum+=acc[i][j];
+    sums[gl_GlobalInvocationID.x]=sum;
+}

@@ -1,0 +1,501 @@
+AMD Radeon 780M (RADV PHOENIX) | timestamp 10.019 ns / 64 bits | VK_KHR_performance_query=0
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0xa4d2bf28, 0x9087675c, 0x131f45d8, 0x541d29d4, 0x42c99bc4, 0x49834d55, 0xbffb8980, 0xc27283e1}
+workgroup_size: 256, 1, 1
+next_stage: MESA_SHADER_VERTEX
+num_ssbos: 2
+system_values_read: 0x00000000'00000000'00002100'00000100
+shared_size: 1060
+subgroup_size: 0
+uses_wide_subgroup_intrinsics: true
+divergence_analysis_run: true
+bit_sizes_float: 0x20
+bit_sizes_int: 0x21
+separate_shader: true
+writes_memory: true
+decl_var ssbo INTERP_MODE_NONE restrict readonly block #0 (~0, 0, 0)
+decl_var ssbo INTERP_MODE_NONE restrict writeonly block #1 (~0, 0, 1)
+decl_function main () (entrypoint)
+
+impl main {
+    con block b0:        // preds:
+    div 32    %454 = @load_vector_arg_amd (base=4, arg_upper_bound_u32_amd=255)
+    con 32x3   %35 = @load_workgroup_id
+    con 32    %240 = load_const (0x00000008)
+    con 32     %38 = ishl %35.x, %240 (0x8)
+    div 32     %39 = iadd %38, %454
+    con 32    %447 = @load_scalar_arg_amd (base=1, arg_upper_bound_u32_amd=0)
+    con 32    %441 = load_const (0xffff8000 = -32768 = 4294934528)
+    con 64    %442 = pack_64_2x32_split %447, %441 (0xffff8000)
+    con 32     %27 = load_const (0x00000000)
+    con 32x4  %444 = @load_smem_amd (%442, %27 (0x0)) (align_mul=16, align_offset=0)
+    con 32    %263 = load_const (0x00000002)
+    div 32    %264 = ishl %39, %263 (0x2)
+    div 32    %262 = @load_ssbo (%444, %264) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32    %341 = ishl %454, %263 (0x2)
+                     @store_shared (%262, %341) (base=36, wrmask=x, align_mul=4, align_offset=0)
+    con 32     %46 = load_const (0xff800000 = -inf)
+    div 32     %47 = fmax %46 (-inf), %262
+    con 32     %50 = @reduce (%47) (reduction_op=fmax, cluster_size=0)
+    div 1      %51 = @elect
+                     // succs: b1 b2
+    if %51 {
+        div block b1:        // preds: b0
+        div 32    %458 = @load_scalar_arg_amd (base=3, arg_upper_bound_u32_amd=0)
+        div 32    %460 = load_const (0x00000014 = 20)
+        div 32    %459 = load_const (0x00000005)
+        div 32    %461 = ubfe %458, %460 (0x14), %459 (0x5)
+        con 32    %337 = ishl %461, %263 (0x2)
+                         @store_shared (%50, %337) (base=0, wrmask=x, align_mul=4, align_offset=0)
+                         // succs: b3
+    } else {
+        div block b2:  // preds: b0, succs: b3
+    }
+    con block b3:        // preds: b1 b2
+                     @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    div 1      %55 = ieq %454, %27 (0x0)
+                     // succs: b4 b5
+    if %55 {
+        div block b4:        // preds: b3
+        con 32x2  %331 = @load_shared (%27 (0x0)) (base=4, align_mul=1073741824, align_offset=4)
+        con 32     %64 = fmax %50, %331.x
+        con 32     %74 = fmax %64, %331.y
+        con 32x2  %323 = @load_shared (%27 (0x0)) (base=12, align_mul=1073741824, align_offset=12)
+        con 32     %84 = fmax %74, %323.x
+        con 32     %94 = fmax %84, %323.y
+        con 32x2  %315 = @load_shared (%27 (0x0)) (base=20, align_mul=1073741824, align_offset=20)
+        con 32    %104 = fmax %94, %315.x
+        con 32    %114 = fmax %104, %315.y
+        con 32    %307 = @load_shared (%27 (0x0)) (base=28, align_mul=1073741824, align_offset=28)
+        con 32    %124 = fmax %114, %307
+                         @store_shared (%124, %27 (0x0)) (base=32, wrmask=x, align_mul=1073741824, align_offset=32)
+                         // succs: b6
+    } else {
+        div block b5:  // preds: b3, succs: b6
+    }
+    con block b6:        // preds: b4 b5
+                     @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    con 32    %304 = @load_shared (%27 (0x0)) (base=32, align_mul=1073741824, align_offset=32)
+                     @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    div 32    %303 = @load_shared (%341) (base=36, align_mul=4, align_offset=0)
+    div 32    %481 = fsub %303, %304
+    con 32    %140 = load_const (0x3fb8aa3b = 1.442695)
+    div 32    %141 = fmul %481, %140 (1.442695)
+    div 32    %142 = fexp2 %141
+                     @store_shared (%142, %341) (base=36, wrmask=x, align_mul=4, align_offset=0)
+    con 32    %145 = @reduce (%142) (reduction_op=fadd, cluster_size=0)
+    div 1     %146 = @elect
+                     // succs: b7 b8
+    if %146 {
+        div block b7:        // preds: b6
+        div 32    %462 = @load_scalar_arg_amd (base=3, arg_upper_bound_u32_amd=0)
+        div 32    %464 = load_const (0x00000014 = 20)
+        div 32    %463 = load_const (0x00000005)
+        div 32    %465 = ubfe %462, %464 (0x14), %463 (0x5)
+        con 32    %300 = ishl %465, %263 (0x2)
+                         @store_shared (%145, %300) (base=0, wrmask=x, align_mul=4, align_offset=0)
+                         // succs: b9
+    } else {
+        div block b8:  // preds: b6, succs: b9
+    }
+    con block b9:// preds: b7 b8
+    @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    // succs: b10 b11
+    if %55 {
+        div block b10:       // preds: b9
+        con 32x2  %294 = @load_shared (%27 (0x0)) (base=4, align_mul=1073741824, align_offset=4)
+        con 32    %158 = fadd %145, %294.x
+        con 32    %168 = fadd %158, %294.y
+        con 32x2  %286 = @load_shared (%27 (0x0)) (base=12, align_mul=1073741824, align_offset=12)
+        con 32    %178 = fadd %168, %286.x
+        con 32    %188 = fadd %178, %286.y
+        con 32x2  %278 = @load_shared (%27 (0x0)) (base=20, align_mul=1073741824, align_offset=20)
+        con 32    %198 = fadd %188, %278.x
+        con 32    %208 = fadd %198, %278.y
+        con 32    %270 = @load_shared (%27 (0x0)) (base=28, align_mul=1073741824, align_offset=28)
+        con 32    %218 = fadd %208, %270
+                         @store_shared (%218, %27 (0x0)) (base=32, wrmask=x, align_mul=1073741824, align_offset=32)
+                         // succs: b12
+    } else {
+        div block b11:  // preds: b9, succs: b12
+    }
+    con block b12:       // preds: b10 b11
+                     @barrier (execution_scope=WORKGROUP, memory_scope=WORKGROUP, mem_semantics=ACQ|REL, mem_modes=shared)
+    con 32    %269 = @load_shared (%27 (0x0)) (base=32, align_mul=1073741824, align_offset=32)
+    div 32    %268 = @load_shared (%341) (base=36, align_mul=4, align_offset=0)
+    con 32    %230 = frcp %269
+    div 32    %234 = fmul %268, %230
+    con 32    %436 = load_const (0x00000010 = 16)
+    con 32x4  %430 = @load_smem_amd (%442, %436 (0x10)) (align_mul=16, align_offset=0)
+                     @store_ssbo (%234, %430, %264) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+                     // succs: b13
+    block b13:
+}
+
+After RA:
+ACO shader stage: SW (CS), HW (COMPUTE_SHADER)
+BB0
+/* logical preds: / linear preds: / kind: top-level, branch, */
+	 s2: %66:s[0-1],  s1: %67:s[2],  s1: %68:s[3],  s1: %69:s[4],  v1: %70:v[0] = p_startpgm
+	p_logical_start
+	 s1: %157:s[0] = p_parallelcopy %68:s[3]
+	 s2: %8:s[2-3] = p_create_vector %67:s[2], 0xffff8000
+	 s4: %10:s[8-11] = s_load_dwordx4 %8:s[2-3], 0
+	 v1: %5:v[1] = v_lshl_add_u32 %157:s[0], 8, %70:v[0]
+	 v1: %12:v[1] = v_lshlrev_b32 2, %5:v[1]
+	 v1: %13:v[2] = buffer_load_dword %10:s[8-11], %12:v[1], 0 offen storage:buffer semantics:private,reorder
+	 v1: %14:v[3] = v_lshlrev_b32 2, (is16bit)%70:v[0]
+	 lv1: %149:v[63] = p_start_linear_vgpr
+	 lv1: %150:v[62] = p_start_linear_vgpr
+	 s1: %18:s[1] = p_parallelcopy 1
+	ds_write_b32 %14:v[3], %13:v[2] offset0:36 storage:shared
+	 v1: %16:v[2] = v_max_f32 0xff800000, %13:v[2]
+	 s1: %17:s[5],  s1: %79:s[6],  s1: %80:scc = p_reduce %16:v[2], %149:v[63], %150:v[62] op:fmax32 cluster_size:32
+	p_logical_end
+	 s1: %0:exec_lo = p_parallelcopy %18:s[1]
+	p_cbranch_z %0:exec_lo BB2, BB1
+BB1
+/* logical preds: BB0, / linear preds: BB0, / kind: uniform, */
+	p_logical_start
+	 s1: %22:s[0],  s1: %81:scc = s_bfe_u32 %69:s[4], 0x50014
+	 s1: %23:s[0],  s1: %82:scc = s_lshl_b32 (is16bit)%22:s[0], 2
+	 v1: %83:v[2] = p_parallelcopy %23:s[0]
+	 v1: %84:v[4] = p_parallelcopy %17:s[5]
+	ds_write_b32 %83:v[2], %84:v[4] storage:shared
+	p_logical_end
+	p_branch BB3
+BB2
+/* logical preds: / linear preds: BB0, / kind: uniform, */
+	p_branch BB3
+BB3
+/* logical preds: / linear preds: BB1, BB2, / kind: invert, */
+	 s1: %0:exec_lo,  s1: %153:scc = s_andn2_b32 -1, %0:exec_lo
+	p_cbranch_z %0:exec_lo BB5, BB4
+BB4
+/* logical preds: BB0, / linear preds: BB3, / kind: uniform, */
+	p_logical_start
+	p_logical_end
+	p_branch BB6
+BB5
+/* logical preds: / linear preds: BB3, / kind: uniform, */
+	p_branch BB6
+BB6
+/* logical preds: BB1, BB4, / linear preds: BB4, BB5, / kind: top-level, branch, merge, */
+	 s1: %0:exec_lo = p_parallelcopy -1
+	p_logical_start
+	p_barrier storage:shared semantics:acquire,release scope:workgroup exec_scope:workgroup
+	 s1: %24:vcc_lo = v_cmp_eq_i32 0, %70:v[0]
+	p_logical_end
+	 s1: %0:exec_lo = p_parallelcopy %24:vcc_lo
+	p_cbranch_z %0:exec_lo BB8, BB7
+BB7
+/* logical preds: BB6, / linear preds: BB6, / kind: uniform, */
+	p_logical_start
+	 v1: %85:v[0] = p_parallelcopy 0
+	 v2: %86:v[4-5] = ds_read2_b32 %85:v[0] offset0:1 offset1:2 storage:shared
+	 v2: %93:v[6-7] = ds_read2_b32 %85:v[0] offset0:3 offset1:4 storage:shared
+	 v2: %99:v[8-9] = ds_read2_b32 %85:v[0] offset0:5 offset1:6 storage:shared
+	 v1: %105:v[2] = ds_read_b32 %85:v[0] offset0:28 storage:shared
+	 v1: %87:v[4],  v1: %88:v[5] = p_split_vector %86:v[4-5]
+	 v1: %27:v[4] = v_max3_f32 %17:s[5], %87:v[4], %88:v[5]
+	 v1: %94:v[6],  v1: %95:v[7] = p_split_vector %93:v[6-7]
+	 v1: %30:v[6] = v_max3_f32 %94:v[6], %27:v[4], %95:v[7]
+	 v1: %100:v[8],  v1: %101:v[9] = p_split_vector %99:v[8-9]
+	 v1: %33:v[8] = v_max3_f32 %100:v[8], %30:v[6], %101:v[9]
+	 v1: %35:v[2] = v_max_f32 %105:v[2], %33:v[8]
+	ds_write_b32 %85:v[0], %35:v[2] offset0:32 storage:shared
+	p_logical_end
+	p_branch BB9
+BB8
+/* logical preds: / linear preds: BB6, / kind: uniform, */
+	p_branch BB9
+BB9
+/* logical preds: / linear preds: BB7, BB8, / kind: invert, */
+	 s1: %0:exec_lo,  s1: %154:scc = s_andn2_b32 -1, %0:exec_lo
+	p_cbranch_z %0:exec_lo BB11, BB10
+BB10
+/* logical preds: BB6, / linear preds: BB9, / kind: uniform, */
+	p_logical_start
+	p_logical_end
+	p_branch BB12
+BB11
+/* logical preds: / linear preds: BB9, / kind: uniform, */
+	p_branch BB12
+BB12
+/* logical preds: BB7, BB10, / linear preds: BB10, BB11, / kind: top-level, branch, merge, */
+	 s1: %0:exec_lo = p_parallelcopy -1
+	p_logical_start
+	p_barrier storage:shared semantics:acquire,release scope:workgroup exec_scope:workgroup
+	 v1: %108:v[0] = p_parallelcopy 0
+	 v1: %109:v[0] = ds_read_b32 %108:v[0] offset0:32 storage:shared
+	p_barrier storage:shared semantics:acquire,release scope:workgroup exec_scope:workgroup
+	 v1: %37:v[2] = ds_read_b32 %14:v[3] offset0:36 storage:shared
+	 lv1: %151:v[63] = p_start_linear_vgpr
+	 lv1: %152:v[62] = p_start_linear_vgpr
+	 v1: %38:v[0] = v_subrev_f32 %109:v[0], %37:v[2]
+	 v1: %40:v[0] = v_mul_f32 0x3fb8aa3b, %38:v[0]
+	 v1: %41:v[0] = v_exp_f32 %40:v[0]
+	ds_write_b32 %14:v[3], %41:v[0] offset0:36 storage:shared
+	 s1: %42:s[0],  s1: %111:s[5],  s1: %112:scc = p_reduce %41:v[0], %151:v[63], %152:v[62] op:fadd32 cluster_size:32
+	p_logical_end
+	 s1: %0:exec_lo = p_parallelcopy %18:s[1]
+	p_cbranch_z %0:exec_lo BB14, BB13
+BB13
+/* logical preds: BB12, / linear preds: BB12, / kind: uniform, */
+	p_logical_start
+	 s1: %47:s[4],  s1: %113:scc = s_bfe_u32 %69:s[4], 0x50014
+	 s1: %48:s[4],  s1: %114:scc = s_lshl_b32 (is16bit)%47:s[4], 2
+	 v1: %115:v[0] = p_parallelcopy %48:s[4]
+	 v1: %116:v[2] = p_parallelcopy %42:s[0]
+	ds_write_b32 %115:v[0], %116:v[2] storage:shared
+	p_logical_end
+	p_branch BB15
+BB14
+/* logical preds: / linear preds: BB12, / kind: uniform, */
+	p_branch BB15
+BB15
+/* logical preds: / linear preds: BB13, BB14, / kind: invert, */
+	 s1: %0:exec_lo,  s1: %155:scc = s_andn2_b32 -1, %0:exec_lo
+	p_cbranch_z %0:exec_lo BB17, BB16
+BB16
+/* logical preds: BB12, / linear preds: BB15, / kind: uniform, */
+	p_logical_start
+	p_logical_end
+	p_branch BB18
+BB17
+/* logical preds: / linear preds: BB15, / kind: uniform, */
+	p_branch BB18
+BB18
+/* logical preds: BB13, BB16, / linear preds: BB16, BB17, / kind: top-level, branch, merge, */
+	 s1: %0:exec_lo = p_parallelcopy -1
+	p_logical_start
+	p_barrier storage:shared semantics:acquire,release scope:workgroup exec_scope:workgroup
+	p_logical_end
+	 s1: %0:exec_lo = p_parallelcopy %24:vcc_lo
+	p_cbranch_z %0:exec_lo BB20, BB19
+BB19
+/* logical preds: BB18, / linear preds: BB18, / kind: uniform, */
+	p_logical_start
+	 v1: %147:v[0] = p_parallelcopy 0
+	 v2: %118:v[4-5] = ds_read2_b32 %147:v[0] offset0:1 offset1:2 storage:shared
+	 v2: %125:v[6-7] = ds_read2_b32 %147:v[0] offset0:3 offset1:4 storage:shared
+	 v2: %131:v[8-9] = ds_read2_b32 %147:v[0] offset0:5 offset1:6 storage:shared
+	 v1: %137:v[2] = ds_read_b32 %147:v[0] offset0:28 storage:shared
+	 v1: %119:v[4],  v1: %120:v[5] = p_split_vector %118:v[4-5]
+	 v1: %50:v[4] = v_add_f32 %42:s[0], %119:v[4]
+	 v1: %51:v[5] = v_add_f32 %120:v[5], %50:v[4]
+	 v1: %126:v[6],  v1: %127:v[7] = p_split_vector %125:v[6-7]
+	 v1: %53:v[6] = v_add_f32 %126:v[6], %51:v[5]
+	 v1: %54:v[7] = v_add_f32 %127:v[7], %53:v[6]
+	 v1: %132:v[8],  v1: %133:v[9] = p_split_vector %131:v[8-9]
+	 v1: %56:v[8] = v_add_f32 %132:v[8], %54:v[7]
+	 v1: %57:v[9] = v_add_f32 %133:v[9], %56:v[8]
+	 v1: %59:v[2] = v_add_f32 %137:v[2], %57:v[9]
+	ds_write_b32 %147:v[0], %59:v[2] offset0:32 storage:shared
+	p_logical_end
+	p_branch BB21
+BB20
+/* logical preds: / linear preds: BB18, / kind: uniform, */
+	p_branch BB21
+BB21
+/* logical preds: / linear preds: BB19, BB20, / kind: invert, */
+	 s1: %0:exec_lo,  s1: %156:scc = s_andn2_b32 -1, %0:exec_lo
+	p_cbranch_z %0:exec_lo BB23, BB22
+BB22
+/* logical preds: BB18, / linear preds: BB21, / kind: uniform, */
+	p_logical_start
+	p_logical_end
+	p_branch BB24
+BB23
+/* logical preds: / linear preds: BB21, / kind: uniform, */
+	p_branch BB24
+BB24
+/* logical preds: BB19, BB22, / linear preds: BB22, BB23, / kind: uniform, top-level, merge, */
+	 s1: %0:exec_lo = p_parallelcopy -1
+	p_logical_start
+	p_barrier storage:shared semantics:acquire,release scope:workgroup exec_scope:workgroup
+	 v1: %148:v[0] = p_parallelcopy 0
+	 v1: %141:v[0] = ds_read_b32 %148:v[0] offset0:32 storage:shared
+	 v1: %61:v[3] = ds_read_b32 %14:v[3] offset0:36 storage:shared
+	 s4: %65:s[0-3] = s_load_dwordx4 %8:s[2-3], 16
+	 v1: %62:v[0] = v_rcp_f32 %141:v[0]
+	 v1: %63:v[3] = v_mul_f32 %61:v[3], %62:v[0]
+	buffer_store_dword %65:s[0-3], %12:v[1], 0, %63:v[3] offen disable_wqm storage:buffer
+	p_logical_end
+	s_endpgm
+
+Compute Shader
+disasm:
+BB0:
+	s_mov_b32 s0, s3                                            ; be800003
+	s_movk_i32 s3, 0x8000                                       ; b0038000
+	s_load_b128 s[8:11], s[2:3], null                           ; f4080201 f8000000
+	v_lshl_add_u32 v1, s0, 8, v0                                ; d6460001 04011000
+	s_delay_alu instid0(VALU_DEP_1)                             ; bf870001
+	v_lshlrev_b32_e32 v1, 2, v1                                 ; 30020282
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	buffer_load_b32 v2, v1, s[8:11], 0 offen                    ; e0500000 80420201
+	v_lshlrev_b32_e32 v3, 2, v0                                 ; 30060082
+	s_mov_b32 s1, 1                                             ; be810081
+	s_waitcnt vmcnt(0)                                          ; bf8903f7
+	ds_store_b32 v3, v2 offset:36                               ; d8340024 00000203
+	v_max_f32_e32 v2, 0xff800000, v2                            ; 200404ff ff800000
+	s_or_saveexec_b32 s6, -1                                    ; be8622c1
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_cndmask_b32_e64 v63, 0xff800000, v2, s6                   ; d501003f 001a04ff ff800000
+	v_max_f32_dpp v63, v63, v63 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff04b13f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_max_f32_dpp v63, v63, v63 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff044e3f
+	v_max_f32_dpp v63, v63, v63 row_half_mirror row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff05413f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_max_f32_dpp v63, v63, v63 row_mirror row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff05403f
+	v_permlanex16_b32 v62, v63, 0, 0                            ; d65c003e 0201013f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_max_f32_e32 v63, v62, v63                                 ; 207e7f3e
+	s_mov_b32 exec_lo, s1                                       ; befe0001
+	v_readlane_b32 s5, v63, 31                                  ; d7600005 00013f3f
+	s_cbranch_execz BB6                                         ; bfa50008
+BB1:
+	s_bfe_u32 s0, s4, 0x50014                                   ; 9300ff04 00050014
+	v_mov_b32_e32 v4, s5                                        ; 7e080205
+	s_lshl_b32 s0, s0, 2                                        ; 84008200
+	s_delay_alu instid0(SALU_CYCLE_1)                           ; bf870009
+	v_mov_b32_e32 v2, s0                                        ; 7e040200
+	ds_store_b32 v2, v4                                         ; d8340000 00000402
+BB6:
+	s_mov_b32 exec_lo, -1                                       ; befe00c1
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_barrier                                                   ; bfbd0000
+	v_cmpx_eq_i32_e32 0, v0                                     ; 7d840080
+	s_mov_b32 vcc_lo, exec_lo                                   ; beea007e
+	s_cbranch_execz BB12                                        ; bfa50018
+BB7:
+	v_mov_b32_e32 v0, 0                                         ; 7e000280
+	ds_load_2addr_b32 v[4:5], v0 offset0:1 offset1:2            ; d8dc0201 04000000
+	ds_load_2addr_b32 v[6:7], v0 offset0:3 offset1:4            ; d8dc0403 06000000
+	ds_load_2addr_b32 v[8:9], v0 offset0:5 offset1:6            ; d8dc0605 08000000
+	ds_load_b32 v2, v0 offset:28                                ; d8d8001c 02000000
+	s_waitcnt lgkmcnt(3)                                        ; bf89fc37
+	v_max3_f32 v4, s5, v4, v5                                   ; d61c0004 04160805
+	s_waitcnt lgkmcnt(2)                                        ; bf89fc27
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_max3_f32 v6, v6, v4, v7                                   ; d61c0006 041e0906
+	s_waitcnt lgkmcnt(1)                                        ; bf89fc17
+	v_max3_f32 v8, v8, v6, v9                                   ; d61c0008 04260d08
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_delay_alu instid0(VALU_DEP_1)                             ; bf870001
+	v_max_f32_e32 v2, v2, v8                                    ; 20041102
+	ds_store_b32 v0, v2 offset:32                               ; d8340020 00000200
+BB12:
+	s_mov_b32 exec_lo, -1                                       ; befe00c1
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_barrier                                                   ; bfbd0000
+	v_mov_b32_e32 v0, 0                                         ; 7e000280
+	ds_load_b32 v0, v0 offset:32                                ; d8d80020 00000000
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_barrier                                                   ; bfbd0000
+	ds_load_b32 v2, v3 offset:36                                ; d8d80024 02000003
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	v_subrev_f32_e32 v0, v0, v2                                 ; 0a000500
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_mul_f32_e32 v0, 0x3fb8aa3b, v0                            ; 100000ff 3fb8aa3b
+	v_exp_f32_e32 v0, v0                                        ; 7e004b00
+	ds_store_b32 v3, v0 offset:36                               ; d8340024 00000003
+	s_or_saveexec_b32 s5, -1                                    ; be8522c1
+	v_cndmask_b32_e64 v63, 0, v0, s5                            ; d501003f 00160080
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_add_f32_dpp v63, v63, v63 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1 ; 067e7efa ff04b13f
+	v_add_f32_dpp v63, v63, v63 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1 ; 067e7efa ff044e3f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_add_f32_dpp v63, v63, v63 row_half_mirror row_mask:0xf bank_mask:0xf fi:1 ; 067e7efa ff05413f
+	v_add_f32_dpp v63, v63, v63 row_mirror row_mask:0xf bank_mask:0xf fi:1 ; 067e7efa ff05403f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_permlanex16_b32 v62, v63, 0, 0                            ; d65c003e 0201013f
+	v_add_f32_e32 v63, v62, v63                                 ; 067e7f3e
+	s_mov_b32 exec_lo, s1                                       ; befe0001
+	s_delay_alu instid0(VALU_DEP_1)                             ; bf870001
+	v_readlane_b32 s0, v63, 31                                  ; d7600000 00013f3f
+	s_cbranch_execz BB18                                        ; bfa50008
+BB13:
+	s_bfe_u32 s4, s4, 0x50014                                   ; 9304ff04 00050014
+	v_mov_b32_e32 v2, s0                                        ; 7e040200
+	s_lshl_b32 s4, s4, 2                                        ; 84048204
+	s_delay_alu instid0(SALU_CYCLE_1)                           ; bf870009
+	v_mov_b32_e32 v0, s4                                        ; 7e000204
+	ds_store_b32 v0, v2                                         ; d8340000 00000200
+BB18:
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_barrier                                                   ; bfbd0000
+	s_mov_b32 exec_lo, vcc_lo                                   ; befe006a
+	s_cbranch_execz BB24                                        ; bfa50019
+BB19:
+	v_mov_b32_e32 v0, 0                                         ; 7e000280
+	ds_load_2addr_b32 v[4:5], v0 offset0:1 offset1:2            ; d8dc0201 04000000
+	ds_load_2addr_b32 v[6:7], v0 offset0:3 offset1:4            ; d8dc0403 06000000
+	ds_load_2addr_b32 v[8:9], v0 offset0:5 offset1:6            ; d8dc0605 08000000
+	ds_load_b32 v2, v0 offset:28                                ; d8d8001c 02000000
+	s_waitcnt lgkmcnt(3)                                        ; bf89fc37
+	v_add_f32_e32 v4, s0, v4                                    ; 06080800
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_add_f32_e32 v5, v5, v4                                    ; 060a0905
+	s_waitcnt lgkmcnt(2)                                        ; bf89fc27
+	v_add_f32_e32 v6, v6, v5                                    ; 060c0b06
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_add_f32_e32 v7, v7, v6                                    ; 060e0d07
+	s_waitcnt lgkmcnt(1)                                        ; bf89fc17
+	v_add_f32_e32 v8, v8, v7                                    ; 06100f08
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_add_f32_e32 v9, v9, v8                                    ; 06121109
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	v_add_f32_e32 v2, v2, v9                                    ; 06041302
+	ds_store_b32 v0, v2 offset:32                               ; d8340020 00000200
+BB24:
+	s_mov_b32 exec_lo, -1                                       ; befe00c1
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_barrier                                                   ; bfbd0000
+	v_mov_b32_e32 v0, 0                                         ; 7e000280
+	ds_load_b32 v0, v0 offset:32                                ; d8d80020 00000000
+	ds_load_b32 v3, v3 offset:36                                ; d8d80024 03000003
+	s_load_b128 s[0:3], s[2:3], 0x10                            ; f4080001 f8000010
+	s_waitcnt lgkmcnt(1)                                        ; bf89fc17
+	v_rcp_f32_e32 v0, v0                                        ; 7e005500
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_waitcnt_depctr 0xfff                                      ; bf880fff
+	v_mul_f32_e32 v3, v3, v0                                    ; 10060103
+	buffer_store_b32 v3, v1, s[0:3], 0 offen                    ; e0680000 80400301
+	s_nop 0                                                     ; bf800000
+	s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)                        ; bfb60003
+	s_endpgm                                                    ; bfb00000
+
+
+Compute Shader:
+*** SHADER STATS ***
+Driver pipeline hash: 16141968314872987192
+SGPRs: 128
+VGPRs: 64
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 704
+LDS size: 1536
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 715424202
+Instructions: 131
+Copies: 19
+Branches: 4
+Latency: 1075
+Inverse Throughput: 134
+VMEM Clause: 2
+SMEM Clause: 2
+Pre-Sched SGPRs: 8
+Pre-Sched VGPRs: 6
+VALU: 45
+SALU: 16
+VMEM: 2
+SMEM: 2
+VOPD: 0
+********************
+
+

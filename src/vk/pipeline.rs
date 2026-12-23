@@ -47,6 +47,14 @@ impl From<Buffer> for Range {
 
 impl Pipeline {
     pub fn new(gpu: &Gpu, e: &Emitted) -> Result<Pipeline> {
+        Self::with_push_constants(gpu, e, &[])
+    }
+
+    pub(crate) fn with_push_constants(
+        gpu: &Gpu,
+        e: &Emitted,
+        constants: &[vk::PushConstantRange],
+    ) -> Result<Pipeline> {
         let (name, words, bindings, texel) = (e.name.as_str(), e.words.as_slice(), e.bindings, e.texel);
         if !gpu.require_subgroup && e.subgroup != gpu.subgroup {
             return Err(HerbertError::Backend(format!("{name}: subgroup {} on a device fixed at {}", e.subgroup, gpu.subgroup)));
@@ -72,7 +80,7 @@ impl Pipeline {
         }
         .map_err(vk_err("create_descriptor_set_layout"))?;
         let sets = [set_layout];
-        let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets), None) }
+        let layout = unsafe { d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&sets).push_constant_ranges(constants), None) }
             .map_err(vk_err("create_pipeline_layout"))?;
         let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }
             .map_err(vk_err("create_shader_module"))?;

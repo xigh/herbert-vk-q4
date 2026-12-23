@@ -1,0 +1,143 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+// Packed activations [K/64,256,64]. Weights [N/128,K/BK,BK/D,128,D].
+// Paired FFN: one panel contains gate[0..64], up[0..64] at each depth.
+layout(binding=0) readonly buffer Input { uvec4 x[]; };
+layout(binding=1) readonly buffer Weight { uvec4 w[]; };
+#ifdef PAIR
+layout(binding=3) writeonly buffer Product { uvec4 product[]; };
+#else
+layout(binding=3) writeonly buffer Output { float y[]; };
+#endif
+layout(push_constant) uniform Params { uint m,n,k; };
+#define T 256
+#define STRIDE ((BK+8)/8)
+#define MAT(TY,U) coopmat<TY,gl_ScopeSubgroup,16,16,gl_MatrixUse##U>
+layout(local_size_x=T) in;
+#ifndef BUFS
+#define BUFS 1
+#endif
+shared uvec4 a[BUFS*256*STRIDE],b[BUFS*128*STRIDE];
+uvec4 half_weights(uvec4 v) {
+    vec4 lo=uintBitsToFloat(v<<16u),hi=uintBitsToFloat(v&0xffff0000u);
+    uvec4 packed;
+    for(uint l=0;l<4;l++) packed[l]=packHalf2x16(vec2(lo[l],hi[l]));
+    return packed;
+}
+uint adr(uint row,uint z){return row*STRIDE+z/8;}
+uint wa(uint idx){
+    const uint unit=D/8;
+    uint row=idx/unit%128;
+    uint coord=idx/(unit*128)*unit+idx%unit;
+    return row*STRIDE+coord;
+}
+uint input_offset(uint s,uint idx){
+    return (s/64*256+idx/(BK/8))*8+(s%64)/8+idx%(BK/8);
+}
+void main() {
+    uint t=gl_LocalInvocationIndex;
+    uint col=gl_WorkGroupID.y*128;
+#ifdef SWAP
+    uint r=gl_SubgroupID%4*64, c=gl_SubgroupID/4*64;
+#else
+    uint r=gl_SubgroupID/2*64, c=gl_SubgroupID%2*64;
+#endif
+    const uint AX=BK/8,BW=BK/16;
+    MAT(float,Accumulator) acc[4][4];
+    for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+        acc[i][j]=MAT(float,Accumulator)(0.);
+    uvec4 xx[AX],ww[BW];
+#ifndef WAYS
+#define WAYS 1
+#endif
+#ifndef BURST
+#define BURST BW
+#endif
+    // Interleave WAYS panels in bursts of BURST * 4096 bytes.
+    uint panel=gl_WorkGroupID.y;
+    uint wb=panel/WAYS*WAYS*(k*16)+panel%WAYS*BURST*T+t;
+#define LOAD_W(j) w[wb+((j)/BURST*WAYS*BURST+(j)%BURST)*T]
+    for(uint j=0;j<AX;j++) xx[j]=x[input_offset(0,t+j*T)];
+    for(uint j=0;j<BW;j++) ww[j]=LOAD_W(j);
+    uint ax=t;
+    for(uint s=0;s<k;s+=BK){
+        uint next=min(s+BK,k-BK);
+#ifdef ORIGINAL
+#define NEXT_W(j) w[wb+next*16+(j)*T]
+#else
+        wb+=uint(s+BK<k)*WAYS*BW*T;
+#define NEXT_W(j) LOAD_W(j)
+#endif
+#ifdef STEP
+        ax+=uint(s+BK<k)*2048;
+#define LOAD_X(j) x[ax+(j)*T]
+#else
+#define LOAD_X(j) x[input_offset(next,t+(j)*T)]
+#endif
+        uint ab=(s/BK%BUFS)*(256*STRIDE);
+        uint bb=(s/BK%BUFS)*(128*STRIDE);
+        for(uint j=0;j<AX;j++){
+            uint idx=t+j*T;
+            a[ab+idx+idx/(BK/8)]=xx[j];
+#ifndef LATE
+            xx[j]=LOAD_X(j);
+#endif
+        }
+        for(uint j=0;j<BW;j++){
+            b[bb+wa(t+j*T)]=half_weights(ww[j]);
+#ifndef LATE
+            ww[j]=NEXT_W(j);
+#endif
+        }
+        barrier();
+#ifdef LATE
+        for(uint j=0;j<AX;j++) xx[j]=LOAD_X(j);
+        for(uint j=0;j<BW;j++) ww[j]=NEXT_W(j);
+#endif
+        for(uint z=0;z<BK;z+=16){
+            MAT(float16_t,A) left[4];
+            MAT(float16_t,B) right[4];
+            for(uint i=0;i<4;i++)
+                coopMatLoad(left[i],a,ab+adr(r+i*16,z),STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+            for(uint j=0;j<4;j++){
+#ifdef PAIR
+                uint column=c/2+j%2*16+j/2*64;
+#else
+                uint column=c+j*16;
+#endif
+                coopMatLoad(right[j],b,bb+adr(column,z),STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+            }
+#if defined(EARLY) && BUFS==1
+            if(z==BK-16) barrier();
+#endif
+            for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+#ifdef REVERSE
+                acc[j][i]=coopMatMulAdd(left[j],right[i],acc[j][i]);
+#else
+                acc[i][j]=coopMatMulAdd(left[i],right[j],acc[i][j]);
+#endif
+        }
+#if BUFS==1 && !defined(EARLY)
+        barrier();
+#endif
+    }
+#ifdef PAIR
+    for(uint i=0;i<4;i++) for(uint j=0;j<2;j++){
+        MAT(float,Accumulator) f=acc[i][j];
+        for(uint l=0;l<f.length();l++){
+            float gate=f[l];
+            f[l]=gate*acc[i][j+2][l]/(1.+exp(-gate));
+        }
+        MAT(float16_t,Accumulator) h=MAT(float16_t,Accumulator)(f);
+        uint dst=(gl_WorkGroupID.y*256+r+i*16)*8+c/16+j*2;
+        coopMatStore(h,product,dst,8,gl_CooperativeMatrixLayoutRowMajor);
+    }
+#else
+    for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+        coopMatStore(acc[i][j],y,(r+i*16)*n+col+c+j*16,n,gl_CooperativeMatrixLayoutRowMajor);
+#endif
+}

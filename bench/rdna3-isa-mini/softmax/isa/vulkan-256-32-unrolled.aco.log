@@ -1,0 +1,348 @@
+AMD Radeon 780M (RADV PHOENIX) | timestamp 10.019 ns / 64 bits | VK_KHR_performance_query=0
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x7e213d38, 0x212c21a9, 0x4b523265, 0xca787683, 0x511a22ec, 0x41798f4c, 0x5f8bcc50, 0x620ef1fc}
+workgroup_size: 32, 1, 1
+next_stage: MESA_SHADER_VERTEX
+num_ssbos: 2
+system_values_read: 0x00000000'00000000'00002100'00000000
+subgroup_size: 0
+uses_wide_subgroup_intrinsics: true
+divergence_analysis_run: true
+bit_sizes_float: 0x20
+bit_sizes_int: 0x21
+separate_shader: true
+writes_memory: true
+decl_var ssbo INTERP_MODE_NONE restrict readonly block #0 (~0, 0, 0)
+decl_var ssbo INTERP_MODE_NONE restrict writeonly block #1 (~0, 0, 1)
+decl_function main () (entrypoint)
+
+impl main {
+    con block b0:         // preds:
+    div 32    %4267 = @load_vector_arg_amd (base=3, arg_upper_bound_u32_amd=31)
+    con 32x3   %245 = @load_workgroup_id
+    con 32     %331 = load_const (0x00000008)
+    con 32     %328 = ishl %245.x, %331 (0x8)
+    div 32       %9 = iadd %328, %4267
+    con 32    %4260 = @load_scalar_arg_amd (base=1, arg_upper_bound_u32_amd=0)
+    con 32    %4254 = load_const (0xffff8000 = -32768 = 4294934528)
+    con 64    %4255 = pack_64_2x32_split %4260, %4254 (0xffff8000)
+    con 32     %259 = load_const (0x00000000)
+    con 32x4  %4257 = @load_smem_amd (%4255, %259 (0x0)) (align_mul=16, align_offset=0)
+    con 32     %455 = load_const (0x00000002)
+    div 32     %456 = ishl %9, %455 (0x2)
+    div 32     %454 = @load_ssbo (%4257, %456) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32    %4553 = load_const (0x00000080 = 128)
+    div 32    %4549 = iadd %456, %4553 (0x80)
+    div 32     %446 = @load_ssbo (%4257, %4549) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    con 32      %17 = load_const (0xff800000 = -inf)
+    div 32      %18 = fmax %17 (-inf), %454
+    div 32      %33 = fmax %18, %446
+    div 32    %4554 = load_const (0x00000100 = 256)
+    div 32    %4545 = iadd %456, %4554 (0x100)
+    div 32     %438 = @load_ssbo (%4257, %4545) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32      %48 = fmax %33, %438
+    div 32    %4555 = load_const (0x00000180 = 384)
+    div 32    %4541 = iadd %456, %4555 (0x180)
+    div 32     %430 = @load_ssbo (%4257, %4541) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32      %63 = fmax %48, %430
+    div 32    %4556 = load_const (0x00000200 = 512)
+    div 32    %4537 = iadd %456, %4556 (0x200)
+    div 32     %422 = @load_ssbo (%4257, %4537) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32      %78 = fmax %63, %422
+    div 32    %4557 = load_const (0x00000280 = 640)
+    div 32    %4533 = iadd %456, %4557 (0x280)
+    div 32     %414 = @load_ssbo (%4257, %4533) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32      %93 = fmax %78, %414
+    div 32    %4558 = load_const (0x00000300 = 768)
+    div 32    %4529 = iadd %456, %4558 (0x300)
+    div 32     %406 = @load_ssbo (%4257, %4529) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32     %108 = fmax %93, %406
+    div 32    %4559 = load_const (0x00000380 = 896)
+    div 32    %4525 = iadd %456, %4559 (0x380)
+    div 32     %398 = @load_ssbo (%4257, %4525) (access=readonly|reorderable, align_mul=4, align_offset=0)
+    div 32     %123 = fmax %108, %398
+    con 32     %128 = @reduce (%123) (reduction_op=fmax, cluster_size=0)
+    div 32    %4567 = fsub %454, %128
+    div 32    %4566 = fsub %446, %128
+    con 32     %131 = load_const (0x3fb8aa3b = 1.442695)
+    div 32     %137 = fmul %4566, %131 (1.442695)
+    div 32     %138 = fexp2 %137
+    div 32     %132 = fmul %4567, %131 (1.442695)
+    div 32     %133 = fexp2 %132
+    div 32     %139 = fadd %133, %138
+    div 32    %4565 = fsub %438, %128
+    div 32     %143 = fmul %4565, %131 (1.442695)
+    div 32     %144 = fexp2 %143
+    div 32     %145 = fadd %139, %144
+    div 32    %4564 = fsub %430, %128
+    div 32     %149 = fmul %4564, %131 (1.442695)
+    div 32     %150 = fexp2 %149
+    div 32     %151 = fadd %145, %150
+    div 32    %4563 = fsub %422, %128
+    div 32     %155 = fmul %4563, %131 (1.442695)
+    div 32     %156 = fexp2 %155
+    div 32     %157 = fadd %151, %156
+    div 32    %4562 = fsub %414, %128
+    div 32     %161 = fmul %4562, %131 (1.442695)
+    div 32     %162 = fexp2 %161
+    div 32     %163 = fadd %157, %162
+    div 32    %4561 = fsub %406, %128
+    div 32     %167 = fmul %4561, %131 (1.442695)
+    div 32     %168 = fexp2 %167
+    div 32     %169 = fadd %163, %168
+    div 32    %4560 = fsub %398, %128
+    div 32     %173 = fmul %4560, %131 (1.442695)
+    div 32     %174 = fexp2 %173
+    div 32     %175 = fadd %169, %174
+    con 32     %176 = @reduce (%175) (reduction_op=fadd, cluster_size=0)
+    con 32     %280 = frcp %176
+    div 32     %180 = fmul %133, %280
+    con 32    %4214 = load_const (0x00000010 = 16)
+    con 32x4  %4208 = @load_smem_amd (%4255, %4214 (0x10)) (align_mul=16, align_offset=0)
+                      @store_ssbo (%180, %4208, %456) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %188 = fmul %138, %280
+                      @store_ssbo (%188, %4208, %4549) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %196 = fmul %144, %280
+                      @store_ssbo (%196, %4208, %4545) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %204 = fmul %150, %280
+                      @store_ssbo (%204, %4208, %4541) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %212 = fmul %156, %280
+                      @store_ssbo (%212, %4208, %4537) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %220 = fmul %162, %280
+                      @store_ssbo (%220, %4208, %4533) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %228 = fmul %168, %280
+                      @store_ssbo (%228, %4208, %4529) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+    div 32     %236 = fmul %174, %280
+                      @store_ssbo (%236, %4208, %4525) (wrmask=x, access=writeonly, align_mul=4, align_offset=0)
+                      // succs: b1
+    block b1:
+}
+
+After RA:
+ACO shader stage: SW (CS), HW (COMPUTE_SHADER)
+BB0
+/* logical preds: / linear preds: / kind: uniform, top-level, */
+	 s2: %89:s[0-1],  s1: %90:s[2],  s1: %91:s[3],  v1: %92:v[0] = p_startpgm
+	p_logical_start
+	 s1: %113:s[0] = p_parallelcopy %91:s[3]
+	 s2: %8:s[2-3] = p_create_vector %90:s[2], 0xffff8000
+	 s4: %10:s[4-7] = s_load_dwordx4 %8:s[2-3], 0
+	 s4: %81:s[8-11] = s_load_dwordx4 %8:s[2-3], 16
+	 v1: %5:v[0] = v_lshl_add_u32 %113:s[0], 8, %92:v[0]
+	 v1: %12:v[0] = v_lshlrev_b32 2, %5:v[0]
+	 v1: %13:v[1] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offen storage:buffer semantics:private,reorder
+	 v1: %16:v[2] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:128 offen storage:buffer semantics:private,reorder
+	 v1: %22:v[3] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:256 offen storage:buffer semantics:private,reorder
+	 v1: %26:v[4] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:384 offen storage:buffer semantics:private,reorder
+	 v1: %30:v[5] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:512 offen storage:buffer semantics:private,reorder
+	 v1: %34:v[6] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:640 offen storage:buffer semantics:private,reorder
+	 v1: %38:v[7] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:768 offen storage:buffer semantics:private,reorder
+	 v1: %42:v[8] = buffer_load_dword %10:s[4-7], %12:v[0], 0 offset:896 offen storage:buffer semantics:private,reorder
+	 lv1: %109:v[63] = p_start_linear_vgpr
+	 lv1: %110:v[62] = p_start_linear_vgpr
+	 s1: %47:s[1] = p_parallelcopy 0x3fb8aa3b
+	 lv1: %111:v[61] = p_start_linear_vgpr
+	 lv1: %112:v[60] = p_start_linear_vgpr
+	 v1: %19:v[9] = v_max3_f32 0xff800000, %13:v[1], %16:v[2]
+	 v1: %27:v[9] = v_max3_f32 %19:v[9], %22:v[3], %26:v[4]
+	 v1: %35:v[9] = v_max3_f32 %27:v[9], %30:v[5], %34:v[6]
+	 v1: %43:v[9] = v_max3_f32 %35:v[9], %38:v[7], %42:v[8]
+	 s1: %44:s[2],  s1: %101:s[3],  s1: %102:scc = p_reduce %43:v[9], %109:v[63], %110:v[62] op:fmax32 cluster_size:32
+	 v1: %45:v[1] = v_subrev_f32 %44:s[2], %13:v[1]
+	 v1: %46:v[2] = v_subrev_f32 %44:s[2], %16:v[2]
+	 v1: %48:v[2] = v_mul_f32 %47:s[1], %46:v[2]
+	 v1: %49:v[2] = v_exp_f32 %48:v[2]
+	 v1: %50:v[1] = v_mul_f32 %47:s[1], %45:v[1]
+	 v1: %51:v[1] = v_exp_f32 %50:v[1]
+	 v1: %52:v[10] = v_add_f32 %51:v[1], %49:v[2]
+	 v1: %53:v[3] = v_subrev_f32 %44:s[2], %22:v[3]
+	 v1: %54:v[3] = v_mul_f32 %47:s[1], %53:v[3]
+	 v1: %55:v[3] = v_exp_f32 %54:v[3]
+	 v1: %56:v[10] = v_add_f32 %52:v[10], %55:v[3]
+	 v1: %57:v[4] = v_subrev_f32 %44:s[2], %26:v[4]
+	 v1: %58:v[4] = v_mul_f32 %47:s[1], %57:v[4]
+	 v1: %59:v[4] = v_exp_f32 %58:v[4]
+	 v1: %60:v[10] = v_add_f32 %56:v[10], %59:v[4]
+	 v1: %61:v[5] = v_subrev_f32 %44:s[2], %30:v[5]
+	 v1: %62:v[5] = v_mul_f32 %47:s[1], %61:v[5]
+	 v1: %63:v[5] = v_exp_f32 %62:v[5]
+	 v1: %64:v[10] = v_add_f32 %60:v[10], %63:v[5]
+	 v1: %65:v[6] = v_subrev_f32 %44:s[2], %34:v[6]
+	 v1: %66:v[6] = v_mul_f32 %47:s[1], %65:v[6]
+	 v1: %67:v[6] = v_exp_f32 %66:v[6]
+	 v1: %68:v[10] = v_add_f32 %64:v[10], %67:v[6]
+	 v1: %69:v[7] = v_subrev_f32 %44:s[2], %38:v[7]
+	 v1: %70:v[7] = v_mul_f32 %47:s[1], %69:v[7]
+	 v1: %71:v[7] = v_exp_f32 %70:v[7]
+	 v1: %72:v[10] = v_add_f32 %68:v[10], %71:v[7]
+	 v1: %73:v[8] = v_subrev_f32 %44:s[2], %42:v[8]
+	 v1: %74:v[8] = v_mul_f32 %47:s[1], %73:v[8]
+	 v1: %75:v[8] = v_exp_f32 %74:v[8]
+	 v1: %76:v[10] = v_add_f32 %72:v[10], %75:v[8]
+	 s1: %77:s[4],  s1: %103:s[5],  s1: %104:scc = p_reduce %76:v[10], %111:v[61], %112:v[60] op:fadd32 cluster_size:32
+	 v1: %78:v[11] = v_rcp_f32 %77:s[4]
+	 v1: %79:v[1] = v_mul_f32 %51:v[1], %78:v[11]
+	 v1: %82:v[2] = v_mul_f32 %49:v[2], %78:v[11]
+	 v1: %83:v[3] = v_mul_f32 %55:v[3], %78:v[11]
+	 v1: %84:v[4] = v_mul_f32 %59:v[4], %78:v[11]
+	 v1: %85:v[5] = v_mul_f32 %63:v[5], %78:v[11]
+	 v1: %86:v[6] = v_mul_f32 %67:v[6], %78:v[11]
+	 v1: %87:v[7] = v_mul_f32 %71:v[7], %78:v[11]
+	 v1: %88:v[8] = v_mul_f32 %75:v[8], %78:v[11]
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %79:v[1] offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %82:v[2] offset:128 offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %83:v[3] offset:256 offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %84:v[4] offset:384 offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %85:v[5] offset:512 offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %86:v[6] offset:640 offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %87:v[7] offset:768 offen disable_wqm storage:buffer
+	buffer_store_dword %81:s[8-11], %12:v[0], 0, %88:v[8] offset:896 offen disable_wqm storage:buffer
+	p_logical_end
+	s_endpgm
+
+Compute Shader
+disasm:
+BB0:
+	s_mov_b32 s0, s3                                            ; be800003
+	s_movk_i32 s3, 0x8000                                       ; b0038000
+	s_clause 0x1                                                ; bf850001
+	s_load_b128 s[4:7], s[2:3], null                            ; f4080101 f8000000
+	s_load_b128 s[8:11], s[2:3], 0x10                           ; f4080201 f8000010
+	v_lshl_add_u32 v0, s0, 8, v0                                ; d6460000 04011000
+	s_delay_alu instid0(VALU_DEP_1)                             ; bf870001
+	v_lshlrev_b32_e32 v0, 2, v0                                 ; 30000082
+	s_waitcnt lgkmcnt(0)                                        ; bf89fc07
+	s_clause 0x7                                                ; bf850007
+	buffer_load_b32 v1, v0, s[4:7], 0 offen                     ; e0500000 80410100
+	buffer_load_b32 v2, v0, s[4:7], 0 offen offset:128          ; e0500080 80410200
+	buffer_load_b32 v3, v0, s[4:7], 0 offen offset:256          ; e0500100 80410300
+	buffer_load_b32 v4, v0, s[4:7], 0 offen offset:384          ; e0500180 80410400
+	buffer_load_b32 v5, v0, s[4:7], 0 offen offset:512          ; e0500200 80410500
+	buffer_load_b32 v6, v0, s[4:7], 0 offen offset:640          ; e0500280 80410600
+	buffer_load_b32 v7, v0, s[4:7], 0 offen offset:768          ; e0500300 80410700
+	buffer_load_b32 v8, v0, s[4:7], 0 offen offset:896          ; e0500380 80410800
+	s_mov_b32 s1, 0x3fb8aa3b                                    ; be8100ff 3fb8aa3b
+	s_waitcnt vmcnt(6)                                          ; bf891bf7
+	v_max3_f32 v9, 0xff800000, v1, v2                           ; d61c0009 040a02ff ff800000
+	s_waitcnt vmcnt(4)                                          ; bf8913f7
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_max3_f32 v9, v9, v3, v4                                   ; d61c0009 04120709
+	s_waitcnt vmcnt(2)                                          ; bf890bf7
+	v_max3_f32 v9, v9, v5, v6                                   ; d61c0009 041a0b09
+	s_waitcnt vmcnt(0)                                          ; bf8903f7
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_max3_f32 v9, v9, v7, v8                                   ; d61c0009 04220f09
+	s_or_saveexec_b32 s3, -1                                    ; be8322c1
+	v_cndmask_b32_e64 v63, 0xff800000, v9, s3                   ; d501003f 000e12ff ff800000
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_max_f32_dpp v63, v63, v63 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff04b13f
+	v_max_f32_dpp v63, v63, v63 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff044e3f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_max_f32_dpp v63, v63, v63 row_half_mirror row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff05413f
+	v_max_f32_dpp v63, v63, v63 row_mirror row_mask:0xf bank_mask:0xf fi:1 ; 207e7efa ff05403f
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_permlanex16_b32 v62, v63, 0, 0                            ; d65c003e 0201013f
+	v_max_f32_e32 v63, v62, v63                                 ; 207e7f3e
+	s_mov_b32 exec_lo, s3                                       ; befe0003
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_readlane_b32 s2, v63, 31                                  ; d7600002 00013f3f
+	v_subrev_f32_e32 v4, s2, v4                                 ; 0a080802
+	v_subrev_f32_e32 v6, s2, v6                                 ; 0a0c0c02
+	v_subrev_f32_e32 v1, s2, v1                                 ; 0a020202
+	s_delay_alu instid0(VALU_DEP_3) | instskip(SKIP_3) | instid1(VALU_DEP_4) ; bf870243
+	v_dual_mul_f32 v4, s1, v4 :: v_dual_subrev_f32 v5, s2, v5   ; c8cc0801 04040a02
+	v_dual_mul_f32 v6, s1, v6 :: v_dual_subrev_f32 v7, s2, v7   ; c8cc0c01 06060e02
+	v_subrev_f32_e32 v8, s2, v8                                 ; 0a101002
+	v_dual_mul_f32 v1, s1, v1 :: v_dual_subrev_f32 v2, s2, v2   ; c8cc0201 01020402
+	v_exp_f32_e32 v4, v4                                        ; 7e084b04
+	v_exp_f32_e32 v6, v6                                        ; 7e0c4b06
+	v_mul_f32_e32 v8, s1, v8                                    ; 10101001
+	v_exp_f32_e32 v1, v1                                        ; 7e024b01
+	v_dual_subrev_f32 v3, s2, v3 :: v_dual_mul_f32 v2, s1, v2   ; c9860602 03020401
+	v_exp_f32_e32 v8, v8                                        ; 7e104b08
+	v_exp_f32_e32 v2, v2                                        ; 7e044b02
+	s_waitcnt_depctr 0xfff                                      ; bf880fff
+	v_dual_mul_f32 v3, s1, v3 :: v_dual_add_f32 v10, v1, v2     ; c8c80601 030a0501
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_2) | instid1(VALU_DEP_1) ; bf8700b1
+	v_exp_f32_e32 v3, v3                                        ; 7e064b03
+	s_waitcnt_depctr 0xfff                                      ; bf880fff
+	v_add_f32_e32 v10, v10, v3                                  ; 0614070a
+	v_dual_add_f32 v10, v10, v4 :: v_dual_mul_f32 v5, s1, v5    ; c906090a 0a040a01
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_2) | instid1(VALU_DEP_1) ; bf8700b1
+	v_exp_f32_e32 v5, v5                                        ; 7e0a4b05
+	s_waitcnt_depctr 0xfff                                      ; bf880fff
+	v_add_f32_e32 v10, v10, v5                                  ; 06140b0a
+	v_dual_add_f32 v10, v10, v6 :: v_dual_mul_f32 v7, s1, v7    ; c9060d0a 0a060e01
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_2) | instid1(VALU_DEP_1) ; bf8700b1
+	v_exp_f32_e32 v7, v7                                        ; 7e0e4b07
+	s_waitcnt_depctr 0xfff                                      ; bf880fff
+	v_add_f32_e32 v10, v10, v7                                  ; 06140f0a
+	v_add_f32_e32 v10, v10, v8                                  ; 0614110a
+	s_or_saveexec_b32 s5, -1                                    ; be8522c1
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_cndmask_b32_e64 v61, 0, v10, s5                           ; d501003d 00161480
+	v_add_f32_dpp v61, v61, v61 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf fi:1 ; 067a7afa ff04b13d
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_add_f32_dpp v61, v61, v61 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf fi:1 ; 067a7afa ff044e3d
+	v_add_f32_dpp v61, v61, v61 row_half_mirror row_mask:0xf bank_mask:0xf fi:1 ; 067a7afa ff05413d
+	s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1) ; bf870091
+	v_add_f32_dpp v61, v61, v61 row_mirror row_mask:0xf bank_mask:0xf fi:1 ; 067a7afa ff05403d
+	v_permlanex16_b32 v60, v61, 0, 0                            ; d65c003c 0201013d
+	s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(VALU_DEP_1) ; bf8700a1
+	v_add_f32_e32 v61, v60, v61                                 ; 067a7b3c
+	s_mov_b32 exec_lo, s5                                       ; befe0005
+	v_readlane_b32 s4, v61, 31                                  ; d7600004 00013f3d
+	s_delay_alu instid0(VALU_DEP_1)                             ; bf870001
+	v_rcp_f32_e32 v11, s4                                       ; 7e165404
+	s_waitcnt_depctr 0xfff                                      ; bf880fff
+	v_mul_f32_e32 v7, v7, v11                                   ; 100e1707
+	v_dual_mul_f32 v6, v11, v6 :: v_dual_mul_f32 v1, v1, v11    ; c8c60d0b 06001701
+	v_dual_mul_f32 v8, v11, v8 :: v_dual_mul_f32 v5, v5, v11    ; c8c6110b 08041705
+	v_mul_f32_e32 v3, v3, v11                                   ; 10061703
+	v_mul_f32_e32 v2, v2, v11                                   ; 10041702
+	v_mul_f32_e32 v4, v4, v11                                   ; 10081704
+	s_clause 0x7                                                ; bf850007
+	buffer_store_b32 v1, v0, s[8:11], 0 offen                   ; e0680000 80420100
+	buffer_store_b32 v2, v0, s[8:11], 0 offen offset:128        ; e0680080 80420200
+	buffer_store_b32 v3, v0, s[8:11], 0 offen offset:256        ; e0680100 80420300
+	buffer_store_b32 v4, v0, s[8:11], 0 offen offset:384        ; e0680180 80420400
+	buffer_store_b32 v5, v0, s[8:11], 0 offen offset:512        ; e0680200 80420500
+	buffer_store_b32 v6, v0, s[8:11], 0 offen offset:640        ; e0680280 80420600
+	buffer_store_b32 v7, v0, s[8:11], 0 offen offset:768        ; e0680300 80420700
+	buffer_store_b32 v8, v0, s[8:11], 0 offen offset:896        ; e0680380 80420800
+	s_nop 0                                                     ; bf800000
+	s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)                        ; bfb60003
+	s_endpgm                                                    ; bfb00000
+
+
+Compute Shader:
+*** SHADER STATS ***
+Driver pipeline hash: 12978800670344637388
+SGPRs: 128
+VGPRs: 64
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 636
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 254453121
+Instructions: 110
+Copies: 3
+Branches: 0
+Latency: 908
+Inverse Throughput: 113
+VMEM Clause: 2
+SMEM Clause: 1
+Pre-Sched SGPRs: 6
+Pre-Sched VGPRs: 12
+VALU: 53
+SALU: 7
+VMEM: 16
+SMEM: 2
+VOPD: 9
+********************
+
+

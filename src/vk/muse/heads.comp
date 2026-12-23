@@ -1,0 +1,56 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=32) in;
+layout(binding=0) buffer Query { float q[]; };
+layout(binding=1) buffer Key { float k[]; };
+layout(binding=2) readonly buffer Value { float v[]; };
+layout(binding=3) writeonly buffer CacheK { uint ck[]; };
+layout(binding=4) writeonly buffer CacheV { uint cv[]; };
+layout(push_constant) uniform Params { uint pos,cap,local_rope,width; };
+void main(){
+    uint row=gl_WorkGroupID.y,head=gl_WorkGroupID.x;
+#ifdef KV_ONLY
+    head+=32;
+#endif
+    uint t=gl_LocalInvocationIndex;
+#ifdef VISION
+    // First half of frequencies uses x, second half y. Position offset is 1.
+    uint i=(row*16+head)*96+t;
+    for(uint j=t;j<48;j+=32){
+        float theta=float(1+(j<24?row%width:row/width))*pow(10000.,-float(j%24)/24.);
+        float c=cos(theta),s=sin(theta);
+        uint a=i+j-t;
+        vec2 u=vec2(q[a],k[a]),z=vec2(q[a+48],k[a+48]);
+        vec2 l=u*c-z*s,h=z*c+u*s;
+        q[a]=l.x; k[a]=l.y; q[a+48]=h.x; k[a+48]=h.y;
+    }
+#else
+    bool key=head>=32;
+    uint index=key?(row*2+head-32)*128:(row*32+head)*128;
+    vec4 a;
+    for(uint j=0;j<4;j++) a[j]=key?k[index+t+32*j]:q[index+t+32*j];
+    a*=(key?1.:3.87)*inversesqrt(subgroupAdd(dot(a,a))/128.+1e-5);
+    if(local_rope!=0){
+        vec2 theta=float(pos+row)*pow(vec2(500000.),-vec2(t,t+32)/64.);
+        vec2 c=cos(theta),s=sin(theta);
+        a=vec4(a.xy*c-a.zw*s,a.zw*c+a.xy*s);
+    }
+    if(key){
+#ifdef KV_F32
+        uint dest=(((pos+row)%cap)*2+head-32)*128+t;
+        for(uint j=0;j<4;j++) {
+            ck[dest+j*32]=floatBitsToUint(a[j]);
+            cv[dest+j*32]=floatBitsToUint(v[index+t+j*32]);
+        }
+#else
+        uint dest=(((pos+row)%cap)*2+head-32)*64+t;
+        ck[dest]=packHalf2x16(a.xy);
+        ck[dest+32]=packHalf2x16(a.zw);
+        cv[dest]=packHalf2x16(vec2(v[index+t],v[index+t+32]));
+        cv[dest+32]=packHalf2x16(vec2(v[index+t+64],v[index+t+96]));
+#endif
+    }else{
+        for(uint j=0;j<4;j++) q[index+t+32*j]=a[j];
+    }
+#endif
+}

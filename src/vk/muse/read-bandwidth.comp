@@ -1,0 +1,29 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Read the complete panel allocation once, retaining a checksum per wave.
+layout(local_size_x=256) in;
+layout(binding=1) readonly buffer Weight { uvec4 data[]; };
+#ifdef CONVERT
+layout(binding=3) writeonly buffer Converted { uvec4 fp[]; };
+#else
+layout(binding=3) writeonly buffer Output { uint y[]; };
+#endif
+void main() {
+    uint id=gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y;
+    uint t=gl_LocalInvocationIndex;
+#ifdef CONVERT
+    for (uint i=0;i<8;i++){
+        uint offset=id*2048+t+i*256;
+        uvec4 v=data[offset];
+        vec4 lo=uintBitsToFloat(v<<16u),hi=uintBitsToFloat(v&0xffff0000u);
+        uvec4 packed;
+        for(uint l=0;l<4;l++) packed[l]=packHalf2x16(vec2(lo[l],hi[l]));
+        fp[offset]=packed;
+    }
+#else
+    uvec4 a=uvec4(0);
+    for (uint i=0;i<8;i++) a ^= data[id*2048+t+i*256];
+    uint hash=subgroupXor(a.x^a.y^a.z^a.w);
+    if(gl_SubgroupInvocationID==0) y[id*8+gl_SubgroupID]=hash;
+#endif
+}

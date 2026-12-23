@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// One contiguous group per K slice, reusable across all output columns.
+layout(local_size_x=128) in;
+layout(binding=0) readonly buffer Input { vec4 x[]; };
+layout(binding=1) writeonly buffer Packed { f16vec4 a[]; };
+#ifdef SWIGLU
+layout(binding=2) readonly buffer Up { vec4 up[]; };
+#endif
+#ifdef CORRECTION
+layout(binding=2) writeonly buffer Low { f16vec4 residual[]; };
+#endif
+layout(push_constant) uniform Params { uint m,k,depth; };
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    uint row=i/(k/4), c=i%(k/4), slice=depth/4;
+    uint dst=(c/slice*256+row)*slice+c%slice;
+    vec4 value=row<m?x[i]:vec4(0.);
+#ifdef SWIGLU
+    if(row<m) value=value*up[i]/(1.+exp(-value));
+#endif
+#ifdef SPLIT_BITS
+    // Round normal inputs to ten explicit mantissa bits in integer arithmetic.
+    // The residual must survive optimization of F32 -> F16 -> F32 casts.
+    uvec4 bits=floatBitsToUint(value);
+    vec4 rounded=uintBitsToFloat((bits+4095u+((bits>>13u)&1u))&0xffffe000u);
+    rounded=mix(rounded,vec4(0.),lessThan(abs(value),vec4(0.00006103515625)));
+    a[dst]=f16vec4(rounded);
+    residual[dst]=f16vec4(value-rounded);
+#else
+    f16vec4 hi=f16vec4(value);
+    a[dst]=hi;
+#ifdef CORRECTION
+    residual[dst]=f16vec4(value-vec4(hi));
+#endif
+#endif
+}

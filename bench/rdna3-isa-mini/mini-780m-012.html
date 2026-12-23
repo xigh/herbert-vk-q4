@@ -1,0 +1,967 @@
+<!doctype html>
+<html lang="fr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini 012 — Arbre de maxima Astra</title>
+<style>
+:root { color-scheme: dark; font: 16px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 1040px; margin: auto; padding: 2rem 1rem 4rem; }
+h1 { font-size: clamp(2.2rem, 6vw, 3.8rem); line-height: 1.1; }
+h2 { margin-top: 2.5rem; }
+a, summary { color: #91e9cd; }
+.scroll, pre { overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: .5rem .65rem; border-bottom: 1px solid #435872; text-align: left; }
+pre { background: #1c2531; padding: 1rem; border-radius: .5rem; }
+details { margin: 1rem 0; }
+summary { cursor: pointer; }
+button { margin-top: .75rem; }
+figure { margin: 1rem 0; }
+svg { display: block; width: min(100%, 640px); }
+svg rect { fill: #173c36; }
+svg text { fill: #e8eef6; font: 16px system-ui; }
+svg .note { fill: #c7d6e5; font-size: 13px; }
+svg path { stroke: #91e9cd; stroke-width: 2; }
+</style>
+<main><nav><a href="mini-780m-011.html">Comparatif du routeur</a></nav><h1>Mini 012 · Arbre de maxima Astra</h1><p>Astra a écrit la boucle de remontée de l’arbre. Les quatre instructions incomplètes de sa réponse ont été complétées pour l’assembleur AMDGPU. Le rapport HTML conserve la réponse brute, le bloc corrigé et le kernel complet. Le reste du routeur vient de Mini 011, avec la construction locale de l’arbre et l’appel à la boucle ajoutés dans le harnais.</p>
+<p>Chaque lane range ses huit candidats en v40 à v47 et les maxima internes en v33 à v39. La racine v33 entre dans la réduction de la wave. Après chaque sélection, EXEC limite l’écriture à la lane gagnante. M0 adresse la feuille à effacer, puis les deux enfants et la destination à chaque niveau. Trois max suffisent à reconstruire la racine de la lane. Le routeur garde ses entrées FP16 et ses poids arrondis en FP16.</p>
+<p><a href="mini-780m-013.html">Mini 013 · Mesurer ce qui ralentit l’arbre</a></p>
+<h2>Résultat sur mini</h2>
+<div class="scroll"><table><thead><tr><th>Tokens</th><th>Indirect, µs</th><th>Arbre Astra, µs</th></tr></thead><tbody><tr><td>1</td><td>5,049</td><td>6,813</td></tr><tr><td>32</td><td>6,172</td><td>7,855</td></tr><tr><td>256</td><td>16,591</td><td>18,435</td></tr><tr><td>1 024</td><td>44,366</td><td>48,969</td></tr></tbody></table></div>
+<p>Même lanceur HSA, cinq passages en ordre alterné et dix-sept dispatchs mesurés après quatre de chauffe. <strong>L’arbre est plus lent dans chaque paire</strong>, de 10 % à 35 % en médiane appariée selon la taille. À 1 024 tokens, on mesure environ 10,3 % de temps en plus.</p>
+<p>Les 44 passages respectent l’oracle sur logits et la tolérance des poids. Le harnais compare les sorties à la variante HSA indirecte. Elles sont identiques bit pour bit, y compris dans les deux jeux de stress. Le deuxième jeu force les huit gagnants à venir de la même lane et fait varier cette lane de 0 à 31. Le test conserve le contrat de classement sur logits de Mini 011.</p>
+<h2>Pourquoi l’arbre coûte plus dans cette version</h2>
+<p>Le nombre de max baisse localement, mais chaque niveau de l’arbre en registres coûte deux lectures relatives, une écriture relative, plusieurs changements de M0 et le contrôle de boucle. Le chemin déroulé sur huit sélections compte <strong>663 instructions émises par le programme, contre 384</strong> dans la variante indirecte. Le comptage inclut les trois tours de la boucle de remontée à chaque retrait. Il décrit le flot assembleur, en unités d’instructions de wave. Le descripteur passe de 24 à 48 VGPR référencés par sa borne next_free_vgpr. Le binaire passe de 1 204 à 1 300 octets. Ces différences sont observables dans le code. La campagne ne compte pas les cycles de stall ni les waves résidentes.</p>
+<h2>Reproduction</h2>
+<p>Télécharger les listings de la page HTML dans un même dossier, puis lancer HSA_SYSROOT=/chemin/vers/sys/usr bash campaign-astra-tree.sh &gt; astra-tree-results.csv. Le script assemble les deux kernels et compare leurs sorties avant d’enregistrer la campagne. Pour lire les résultats archivés, lancer python3 analyse-astra-tree.py CHEMIN_ARCHIVE.</p><p><a href="router/astra-tree/README.md">Markdown</a> · <a href="router/astra-tree/astra-tree-results.csv">Mesures brutes</a> · <a href="router/astra-tree/generated.md">Tableau généré</a></p><h2>Provenance du bloc Astra</h2><details><summary>Réponse brute d’Astra et tentative de correction</summary><pre>```asm
+s_mov_b32 m0,s9
+v_movreld_b32 v32,0
+s_mov_b32 s13,3
+.Ltree_up:
+s_lshr_b32 s9
+s_lshl_b32 s9
+s_mov_b32 m0,s12
+v_movrels_b32 v24,v32
+s_add_u32 m0,s12+1
+v_movrels_b32 v25,v32
+v_max_u32 v24,v24,v25
+s_mov_b32 m0,s9
+v_movreld_b32 v32,v24
+s_sub_u32 s13
+s_cmp_lg_u32 s13,0
+s_cbranch_scc1 .Ltree_up
+```
+
+```asm
+s9 = s9 &gt;&gt; 1
+s_lshr_b32
+s12 = s9 &lt;&lt; 1
+s_lshl_b32
+m0 = s12 + 1
+s_add_u32
+s13 = s13 - 1
+s_sub_u32
+```
+</pre></details><p>Corrections d’assemblage apportées aux opérandes de s_lshr_b32, s_lshl_b32, s_add_u32 et s_sub_u32. La boucle et ses choix d’instructions sont ceux du bloc produit par Astra.</p><h2>Listings téléchargeables</h2><details><summary>astra-update.s</summary><button type="button" data-source="astra-update.s">Télécharger astra-update.s</button><pre><code id="astra-update.s">    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> m0,s9
+    <a href="instructions-rdna3.html#isa-v_movreld_b32">v_movreld_b32</a> v32,0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> s13,3
+.Ltree_up:
+    <a href="instructions-rdna3.html#isa-s_lshr_b32">s_lshr_b32</a> s9, s9, 1
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s12, s9, 1
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> m0,s12
+    <a href="instructions-rdna3.html#isa-v_movrels_b32">v_movrels_b32</a> v24,v32
+    <a href="instructions-rdna3.html#isa-s_add_u32">s_add_u32</a> m0, s12, 1
+    <a href="instructions-rdna3.html#isa-v_movrels_b32">v_movrels_b32</a> v25,v32
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v24,v24,v25
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> m0,s9
+    <a href="instructions-rdna3.html#isa-v_movreld_b32">v_movreld_b32</a> v32,v24
+    <a href="instructions-rdna3.html#isa-s_sub_u32">s_sub_u32</a> s13, s13, 1
+    <a href="instructions-rdna3.html#isa-s_cmp_lg_u32">s_cmp_lg_u32</a> s13,0
+    <a href="instructions-rdna3.html#isa-s_cbranch_scc1">s_cbranch_scc1</a> .Ltree_up
+</code></pre></details>
+<details><summary>route-top8-astra-tree.s</summary><button type="button" data-source="route-top8-astra-tree.s">Télécharger route-top8-astra-tree.s</button><pre><code id="route-top8-astra-tree.s">.text
+.p2align 8
+.globl route
+.type route,@function
+route:
+    // s[0:1]: arguments; s2: token row; v0: lane, 0 to 31.
+    <a href="instructions-rdna3.html#isa-s_load_b128">s_load_b128</a> s[4:7], s[0:1], 0
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s3, s2, 9
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s10, s2, 6
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v1, 1, v0
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v1, s3, v1
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v4, v1, s[4:5] offset:0
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v5, v1, s[4:5] offset:64
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v6, v1, s[4:5] offset:128
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v7, v1, s[4:5] offset:192
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v8, v1, s[4:5] offset:256
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v9, v1, s[4:5] offset:320
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v10, v1, s[4:5] offset:384
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v11, v1, s[4:5] offset:448
+    <a href="instructions-rdna3.html#isa-7">s_waitcnt</a> vmcnt(0)
+    // Sortable finite FP16 key: ordered bits in [23:8], inverse expert ID in [7:0].
+    // Canonicalize signed zero so ties use the lower expert ID.
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v4
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v4, v4, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v4
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v4
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v4, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v4, 8, v4
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 255, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v4, v4, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v5
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v5, v5, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v5
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v5
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v5, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v5, 8, v5
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 223, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v5, v5, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v6
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v6, v6, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v6
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v6
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v6
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v6, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v6, 8, v6
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 191, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v6, v6, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v7
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v7, v7, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v7
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v7
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v7
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v7, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v7, 8, v7
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 159, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v7, v7, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v8
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v8, v8, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v8
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v8
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v8
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v8, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v8, 8, v8
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 127, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v8, v8, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v9
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v9, v9, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v9
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v9
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v9
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v9, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v9, 8, v9
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 95, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v9, v9, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v10
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v10, v10, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v10
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v10
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v10
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v10, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v10, 8, v10
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 63, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v10, v10, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v11
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v11, v11, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v11
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v11
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v11
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v11, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v11, 8, v11
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 31, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v11, v11, v12
+    // The local max tree has root v33 and eight leaves v40 through v47.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v40, v4
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v41, v5
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v42, v6
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v43, v7
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v44, v8
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v45, v9
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v46, v10
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v47, v11
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v39, v46, v47
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v38, v44, v45
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v37, v42, v43
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v36, v40, v41
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v35, v38, v39
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v34, v36, v37
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v33, v34, v35
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v20, 0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> s8, 0
+.Lselect:
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v14, v33
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 row_half_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 row_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-permlanex16">v_permlanex16_b32</a> v13, v14, 0, 0
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v14, v13, v14
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, s8, v0
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v20, v20, v14, vcc_lo
+    // Decode the winning expert into its owner lane and leaf.
+    <a href="instructions-rdna3.html#isa-v_readfirstlane_b32">v_readfirstlane_b32</a> s9, v14
+    <a href="instructions-rdna3.html#isa-s_not_b32">s_not_b32</a> s9, s9
+    <a href="instructions-rdna3.html#isa-12">s_and_b32</a> s12, s9, 31
+    <a href="instructions-rdna3.html#isa-s_bfe_u32">s_bfe_u32</a> s9, s9, 0x30005
+    <a href="instructions-rdna3.html#isa-s_add_u32">s_add_u32</a> s9, s9, 8
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, s12, v0
+    <a href="instructions-rdna3.html#isa-13">s_and_saveexec_b32</a> s11, vcc_lo
+    // Start of Astra&#x27;s tree update.
+<a href="instructions-rdna3.html#isa-11">s_mov_b32</a> m0,s9
+    <a href="instructions-rdna3.html#isa-v_movreld_b32">v_movreld_b32</a> v32,0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> s13,3
+.Ltree_up:
+    <a href="instructions-rdna3.html#isa-s_lshr_b32">s_lshr_b32</a> s9, s9, 1
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s12, s9, 1
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> m0,s12
+    <a href="instructions-rdna3.html#isa-v_movrels_b32">v_movrels_b32</a> v24,v32
+    <a href="instructions-rdna3.html#isa-s_add_u32">s_add_u32</a> m0, s12, 1
+    <a href="instructions-rdna3.html#isa-v_movrels_b32">v_movrels_b32</a> v25,v32
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v24,v24,v25
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> m0,s9
+    <a href="instructions-rdna3.html#isa-v_movreld_b32">v_movreld_b32</a> v32,v24
+    <a href="instructions-rdna3.html#isa-s_sub_u32">s_sub_u32</a> s13, s13, 1
+    <a href="instructions-rdna3.html#isa-s_cmp_lg_u32">s_cmp_lg_u32</a> s13,0
+    <a href="instructions-rdna3.html#isa-s_cbranch_scc1">s_cbranch_scc1</a> .Ltree_up
+    // End of Astra&#x27;s tree update.
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> exec_lo, s11
+    <a href="instructions-rdna3.html#isa-s_add_u32">s_add_u32</a> s8, s8, 1
+    <a href="instructions-rdna3.html#isa-s_cmp_lt_u32">s_cmp_lt_u32</a> s8, 8
+    <a href="instructions-rdna3.html#isa-s_cbranch_scc1">s_cbranch_scc1</a> .Lselect
+    // Recover expert IDs and FP16 logits for the eight winners.
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v21, 255, v20
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v21, 255, v21
+    <a href="instructions-rdna3.html#isa-v_lshrrev_b32">v_lshrrev_b32</a> v22, 8, v20
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v22
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v22
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v22
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v22, v13, v12, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_cvt_f32_f16">v_cvt_f32_f16</a> v22, v22
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v22, 0
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v22, v22, s9
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v22, 0x3fb8aa3b, v22
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v22, v22
+    // Lanes 8 to 31 contribute zero to normalization.
+    <a href="instructions-rdna3.html#isa-v_cmp_gt_u32_e32">v_cmp_gt_u32_e32</a> vcc_lo, 8, v0
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v22, 0, v22, vcc_lo
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v14, v22
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 row_half_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 row_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-permlanex16">v_permlanex16_b32</a> v13, v14, 0, 0
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v14, v13, v14
+    <a href="instructions-rdna3.html#isa-v_rcp_f32">v_rcp_f32</a> v14, v14
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v22, v22, v14
+    <a href="instructions-rdna3.html#isa-v_cvt_f16_f32">v_cvt_f16_f32</a> v22, v22
+    <a href="instructions-rdna3.html#isa-v_cvt_f32_f16">v_cvt_f32_f16</a> v22, v22
+    // Position each chosen expert in increasing ID order, as in Herbert.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v23, 0
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 0
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 1
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 2
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 3
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 4
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 5
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 6
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 7
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, s10, v23
+    <a href="instructions-rdna3.html#isa-v_cmpx_gt_u32_e32">v_cmpx_gt_u32_e32</a> 8, v0
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v23, v21, s[6:7]
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v23, v22, s[6:7] offset:32
+    <a href="instructions-rdna3.html#isa-8">s_waitcnt_vscnt</a> null, 0
+    <a href="instructions-rdna3.html#isa-9">s_endpgm</a>
+.size route, .-route
+.rodata
+.p2align 6
+.amdhsa_kernel route
+    .amdhsa_kernarg_size 16
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 48
+    .amdhsa_next_free_sgpr 14
+    .amdhsa_wavefront_size32 1
+.end_amdhsa_kernel
+</code></pre></details>
+<details><summary>route-top8-relative.s</summary><button type="button" data-source="route-top8-relative.s">Télécharger route-top8-relative.s</button><pre><code id="route-top8-relative.s">.text
+.p2align 8
+.globl route
+.type route,@function
+route:
+    // s[0:1]: arguments; s2: token row; v0: lane, 0 to 31.
+    <a href="instructions-rdna3.html#isa-s_load_b128">s_load_b128</a> s[4:7], s[0:1], 0
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s3, s2, 9
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s10, s2, 6
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v1, 1, v0
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v1, s3, v1
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v4, v1, s[4:5] offset:0
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v5, v1, s[4:5] offset:64
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v6, v1, s[4:5] offset:128
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v7, v1, s[4:5] offset:192
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v8, v1, s[4:5] offset:256
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v9, v1, s[4:5] offset:320
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v10, v1, s[4:5] offset:384
+    <a href="instructions-rdna3.html#isa-global_load_u16">global_load_u16</a> v11, v1, s[4:5] offset:448
+    <a href="instructions-rdna3.html#isa-7">s_waitcnt</a> vmcnt(0)
+    // Sortable finite FP16 key: ordered bits in [23:8], inverse expert ID in [7:0].
+    // Canonicalize signed zero so ties use the lower expert ID.
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v4
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v4, v4, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v4
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v4
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v4, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v4, 8, v4
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 255, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v4, v4, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v5
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v5, v5, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v5
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v5
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v5, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v5, 8, v5
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 223, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v5, v5, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v6
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v6, v6, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v6
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v6
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v6
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v6, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v6, 8, v6
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 191, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v6, v6, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v7
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v7, v7, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v7
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v7
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v7
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v7, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v7, 8, v7
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 159, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v7, v7, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v8
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v8, v8, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v8
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v8
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v8
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v8, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v8, 8, v8
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 127, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v8, v8, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v9
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v9, v9, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v9
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v9
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v9
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v9, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v9, 8, v9
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 95, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v9, v9, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v10
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v10, v10, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v10
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v10
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v10
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v10, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v10, 8, v10
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 63, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v10, v10, v12
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v12, 0x7fff, v11
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v12
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v11, v11, 0, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v11
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v11
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v11
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v11, v12, v13, vcc_lo
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v11, 8, v11
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v12, 31, v0
+    <a href="instructions-rdna3.html#isa-v_or_b32">v_or_b32</a> v11, v11, v12
+    // One top-k pass: reduce integer keys, publish winner into its rank lane, remove it.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v20, 0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> s8, 0
+.Lselect:
+    <a href="instructions-rdna3.html#isa-v_max3_u32">v_max3_u32</a> v14, v4, v5, v6
+    <a href="instructions-rdna3.html#isa-v_max3_u32">v_max3_u32</a> v14, v14, v7, v8
+    <a href="instructions-rdna3.html#isa-v_max3_u32">v_max3_u32</a> v14, v14, v9, v10
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v14, v14, v11
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 row_half_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32_dpp">v_max_u32_dpp</a> v14, v14, v14 row_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-permlanex16">v_permlanex16_b32</a> v13, v14, 0, 0
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_max_u32">v_max_u32</a> v14, v13, v14
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, s8, v0
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v20, v20, v14, vcc_lo
+    // Clear just the winning lane&#x27;s slot. M0 indexes v4 through v11.
+    <a href="instructions-rdna3.html#isa-v_readfirstlane_b32">v_readfirstlane_b32</a> s9, v14
+    <a href="instructions-rdna3.html#isa-s_not_b32">s_not_b32</a> s9, s9
+    <a href="instructions-rdna3.html#isa-s_bfe_u32">s_bfe_u32</a> m0, s9, 0x30005
+    <a href="instructions-rdna3.html#isa-12">s_and_b32</a> s9, s9, 31
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, s9, v0
+    <a href="instructions-rdna3.html#isa-13">s_and_saveexec_b32</a> s11, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_movreld_b32">v_movreld_b32</a> v4, 0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> exec_lo, s11
+    <a href="instructions-rdna3.html#isa-s_add_u32">s_add_u32</a> s8, s8, 1
+    <a href="instructions-rdna3.html#isa-s_cmp_lt_u32">s_cmp_lt_u32</a> s8, 8
+    <a href="instructions-rdna3.html#isa-s_cbranch_scc1">s_cbranch_scc1</a> .Lselect
+    // Recover expert IDs and FP16 logits for the eight winners.
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v21, 255, v20
+    <a href="instructions-rdna3.html#isa-v_sub_u32">v_sub_u32</a> v21, 255, v21
+    <a href="instructions-rdna3.html#isa-v_lshrrev_b32">v_lshrrev_b32</a> v22, 8, v20
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v12, 0x8000, v22
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v13, 0xffff, v22
+    <a href="instructions-rdna3.html#isa-v_cmp_le_u32_e32">v_cmp_le_u32_e32</a> vcc_lo, 0x8000, v22
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v22, v13, v12, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_cvt_f32_f16">v_cvt_f32_f16</a> v22, v22
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v22, 0
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v22, v22, s9
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v22, 0x3fb8aa3b, v22
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v22, v22
+    // Lanes 8 to 31 contribute zero to normalization.
+    <a href="instructions-rdna3.html#isa-v_cmp_gt_u32_e32">v_cmp_gt_u32_e32</a> vcc_lo, 8, v0
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v22, 0, v22, vcc_lo
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v14, v22
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 row_half_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-dpp-add">v_add_f32_dpp</a> v14, v14, v14 row_mirror row_mask:0xf bank_mask:0xf
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-permlanex16">v_permlanex16_b32</a> v13, v14, 0, 0
+    <a href="instructions-rdna3.html#isa-s_delay_alu">s_delay_alu</a> instid0(VALU_DEP_1)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v14, v13, v14
+    <a href="instructions-rdna3.html#isa-v_rcp_f32">v_rcp_f32</a> v14, v14
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v22, v22, v14
+    <a href="instructions-rdna3.html#isa-v_cvt_f16_f32">v_cvt_f16_f32</a> v22, v22
+    <a href="instructions-rdna3.html#isa-v_cvt_f32_f16">v_cvt_f32_f16</a> v22, v22
+    // Position each chosen expert in increasing ID order, as in Herbert.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v23, 0
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 0
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 1
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 2
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 3
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 4
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 5
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 6
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-v_readlane_b32">v_readlane_b32</a> s9, v21, 7
+    <a href="instructions-rdna3.html#isa-v_cmp_lt_u32_e32">v_cmp_lt_u32_e32</a> vcc_lo, s9, v21
+    <a href="instructions-rdna3.html#isa-v_cndmask_b32_e64">v_cndmask_b32_e64</a> v12, 0, 1, vcc_lo
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, v23, v12
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v23, s10, v23
+    <a href="instructions-rdna3.html#isa-v_cmpx_gt_u32_e32">v_cmpx_gt_u32_e32</a> 8, v0
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v23, v21, s[6:7]
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v23, v22, s[6:7] offset:32
+    <a href="instructions-rdna3.html#isa-8">s_waitcnt_vscnt</a> null, 0
+    <a href="instructions-rdna3.html#isa-9">s_endpgm</a>
+.size route, .-route
+.rodata
+.p2align 6
+.amdhsa_kernel route
+    .amdhsa_kernarg_size 16
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 24
+    .amdhsa_next_free_sgpr 12
+    .amdhsa_wavefront_size32 1
+.end_amdhsa_kernel
+</code></pre></details>
+<details><summary>route-fixture.h</summary><button type="button" data-source="route-fixture.h">Télécharger route-fixture.h</button><pre><code id="route-fixture.h">#ifndef ROUTE_FIXTURE_H
+#define ROUTE_FIXTURE_H
+
+#include &lt;math.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+
+enum { experts = 256, top_k = 8, max_rows = 1024 };
+
+static float half_to_float(uint16_t bits)
+{
+    _Float16 half;
+    memcpy(&amp;half, &amp;bits, sizeof(half));
+    return (float)half;
+}
+
+static uint16_t float_to_half(float value)
+{
+    _Float16 half = (_Float16)value;
+    uint16_t bits;
+    memcpy(&amp;bits, &amp;half, sizeof(bits));
+    return bits;
+}
+
+static void fixture(uint16_t *input, unsigned rows, unsigned mode)
+{
+    for (unsigned r = 0; r &lt; rows; ++r) {
+        for (unsigned i = 0; i &lt; experts; ++i) {
+            uint32_t hash = (r * experts + i + 1) * UINT32_C(2654435761);
+            float score = (float)(hash &gt;&gt; 16) / 4096.0f - 8.0f;
+            if (r % 9 == 0) score = (i &amp; 1u) ? -0.0f : 0.0f;
+            if (r % 9 == 1) score = (float)(i % 7) - 3.0f;
+            if (r % 9 == 2) score = -fabsf(score);
+            if (mode == 1) {
+                // Extreme finite half scores expose underflow ties in the original route.
+                score = i == 255 ? 120.0f : -120.0f + (float)(i % 17) / 8.0f;
+            }
+            if (mode == 2) {
+                // All eight winners have the same lane, for all 32 lane IDs.
+                score = i % 32 == r % 32 ? 10.0f - (float)(i / 32) : -10.0f;
+            }
+            input[r * experts + i] = float_to_half(score);
+        }
+    }
+}
+
+static void verify_and_save(const uint16_t *input, const uint32_t *out, unsigned rows,
+                            const char *path, unsigned *bad_ids, double *max_error)
+{
+    *bad_ids = 0;
+    *max_error = 0;
+    for (unsigned r = 0; r &lt; rows; ++r) {
+        const uint16_t *x = input + r * experts;
+        const uint32_t *y = out + r * 2 * top_k;
+        unsigned rank[top_k];
+        int used[experts] = {0};
+        for (unsigned j = 0; j &lt; top_k; ++j) {
+            float best = -INFINITY;
+            unsigned winner = 0;
+            for (unsigned i = 0; i &lt; experts; ++i) {
+                float value = half_to_float(x[i]);
+                if (!used[i] &amp;&amp; value &gt; best) {
+                    best = value;
+                    winner = i;
+                }
+            }
+            rank[j] = winner;
+            used[winner] = 1;
+        }
+        double maximum = half_to_float(x[rank[0]]), sum = 0, out_sum = 0;
+        for (unsigned j = 0; j &lt; top_k; ++j)
+            sum += exp(half_to_float(x[rank[j]]) - maximum);
+        for (unsigned j = 0; j &lt; top_k; ++j) {
+            unsigned id = y[j];
+            if (id &gt;= experts || (j &amp;&amp; id &lt;= y[j - 1])) {
+                fprintf(stderr, &quot;Malformed expert IDs at row %u\n&quot;, r);
+                exit(EXIT_FAILURE);
+            }
+            if (!used[id])
+                ++*bad_ids;
+            float weight;
+            memcpy(&amp;weight, &amp;y[top_k + j], sizeof(weight));
+            if (!isfinite(weight) || weight &lt; 0 ||
+                weight != half_to_float(float_to_half(weight))) {
+                fprintf(stderr, &quot;Malformed half weight at row %u\n&quot;, r);
+                exit(EXIT_FAILURE);
+            }
+            out_sum += weight;
+            if (used[id]) {
+                double ref = exp(half_to_float(x[id]) - maximum) / sum;
+                *max_error = fmax(*max_error, fabs(weight - ref));
+            }
+        }
+        if (fabs(out_sum - 1.0) &gt; 0.001) {
+            fprintf(stderr, &quot;Invalid weight normalization at row %u: %.9g\n&quot;, r, out_sum);
+            exit(EXIT_FAILURE);
+        }
+    }
+    FILE *f = fopen(path, &quot;wb&quot;);
+    size_t words = (size_t)rows * 2 * top_k;
+    if (!f || fwrite(out, sizeof(uint32_t), words, f) != words || fclose(f))
+        exit(EXIT_FAILURE);
+}
+#endif
+</code></pre></details>
+<details><summary>route-hsa-tree.c</summary><button type="button" data-source="route-hsa-tree.c">Télécharger route-hsa-tree.c</button><pre><code id="route-hsa-tree.c">#include &lt;hsa/hsa.h&gt;
+#include &lt;hsa/hsa_ext_amd.h&gt;
+#include &lt;math.h&gt;
+#include &lt;inttypes.h&gt;
+#include &lt;string.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &quot;route-fixture.h&quot;
+
+// Affiche l’appel HSA en échec et le diagnostic du runtime.
+#define CHECK(call) do { \
+    hsa_status_t status = (call); \
+    if (status != HSA_STATUS_SUCCESS) { \
+        const char *description = &quot;unknown error&quot;; \
+        hsa_status_string(status, &amp;description); \
+        fprintf(stderr, &quot;%s: %s\n&quot;, #call, description); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+// Le statut INFO_BREAK arrête l’itération au premier agent GPU.
+static hsa_status_t find_gpu(hsa_agent_t agent, void *result)
+{
+    hsa_device_type_t type;
+    CHECK(hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &amp;type));
+    if (type != HSA_DEVICE_TYPE_GPU)
+        return HSA_STATUS_SUCCESS;
+    *(hsa_agent_t *)result = agent;
+    return HSA_STATUS_INFO_BREAK;
+}
+
+// Cherche une région globale que HSA autorise pour les arguments du kernel.
+static hsa_status_t find_kernarg(hsa_region_t region, void *result)
+{
+    hsa_region_segment_t segment;
+    uint32_t flags;
+    CHECK(hsa_region_get_info(region, HSA_REGION_INFO_SEGMENT, &amp;segment));
+    if (segment != HSA_REGION_SEGMENT_GLOBAL)
+        return HSA_STATUS_SUCCESS;
+    CHECK(hsa_region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &amp;flags));
+    if (!(flags &amp; HSA_REGION_GLOBAL_FLAG_KERNARG))
+        return HSA_STATUS_SUCCESS;
+    *(hsa_region_t *)result = region;
+    return HSA_STATUS_INFO_BREAK;
+}
+
+enum { samples = 17, warmup = 4 };
+
+struct arguments {
+    uint64_t input, output;
+};
+
+static int compare(const void *pa, const void *pb)
+{
+    double a = *(const double *)pa, b = *(const double *)pb;
+    return (a &gt; b) - (a &lt; b);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 5)
+        return EXIT_FAILURE;
+    unsigned rows = strtoul(argv[1], NULL, 10);
+    unsigned mode = strtoul(argv[2], NULL, 10);
+    if (!rows || rows &gt; max_rows || mode &gt; 2)
+        return EXIT_FAILURE;
+
+    CHECK(hsa_init());
+    hsa_agent_t gpu = {0};
+    hsa_region_t region = {0};
+    if (hsa_iterate_agents(find_gpu, &amp;gpu) != HSA_STATUS_INFO_BREAK ||
+        hsa_agent_iterate_regions(gpu, find_kernarg, &amp;region) != HSA_STATUS_INFO_BREAK) {
+        fputs(&quot;GPU or kernarg region unavailable\n&quot;, stderr);
+        return EXIT_FAILURE;
+    }
+
+    char name[64];
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_NAME, name));
+    fprintf(stderr, &quot;GPU: %s\n&quot;, name);
+    if (strcmp(name, &quot;gfx1103&quot;) != 0)
+        return EXIT_FAILURE;
+
+    // Charge et fige le binaire AMDGPU pour obtenir le descripteur du kernel.
+    const char *filename = argv[4];
+    FILE *object = fopen(filename, &quot;rb&quot;);
+    if (!object) {
+        perror(filename);
+        return EXIT_FAILURE;
+    }
+    hsa_code_object_reader_t reader;
+    hsa_executable_t executable;
+    hsa_executable_symbol_t symbol;
+    hsa_profile_t profile;
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_PROFILE, &amp;profile));
+    CHECK(hsa_code_object_reader_create_from_file(fileno(object), &amp;reader));
+    CHECK(hsa_executable_create_alt(profile, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                    NULL, &amp;executable));
+    CHECK(hsa_executable_load_agent_code_object(executable, gpu, reader, NULL, NULL));
+    CHECK(hsa_executable_freeze(executable, NULL));
+    CHECK(hsa_executable_get_symbol_by_name(executable, &quot;route.kd&quot;, &amp;gpu, &amp;symbol));
+
+    // Récupère l’adresse du descripteur et initialise la sortie à zéro.
+    uint64_t kernel;
+    CHECK(hsa_executable_symbol_get_info(symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &amp;kernel));
+    void *allocation;
+    CHECK(hsa_memory_allocate(region, sizeof(struct arguments), &amp;allocation));
+    struct arguments *args = allocation;
+    void *inputs, *outputs;
+    CHECK(hsa_memory_allocate(region, rows * experts * sizeof(uint16_t), &amp;inputs));
+    CHECK(hsa_memory_allocate(region, rows * 2 * top_k * sizeof(uint32_t), &amp;outputs));
+    args-&gt;input = (uintptr_t)inputs;
+    args-&gt;output = (uintptr_t)outputs;
+    fixture(inputs, rows, mode);
+    memset(outputs, 0xff, rows * 2 * top_k * sizeof(uint32_t));
+
+    // Crée une file HSA à producteur unique et un signal de fin initialisé à 1.
+    uint32_t queue_size;
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_QUEUE_MIN_SIZE, &amp;queue_size));
+    hsa_queue_t *queue;
+    CHECK(hsa_queue_create(gpu, queue_size, HSA_QUEUE_TYPE_SINGLE, NULL, NULL, 0, 0, &amp;queue));
+    hsa_signal_t complete;
+    CHECK(hsa_signal_create(1, 0, NULL, &amp;complete));
+
+    CHECK(hsa_amd_profiling_set_profiler_enabled(queue, 1));
+    uint64_t frequency;
+    CHECK(hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &amp;frequency));
+    double times[samples];
+    uint16_t header = (HSA_PACKET_TYPE_KERNEL_DISPATCH &lt;&lt; HSA_PACKET_HEADER_TYPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+    for (unsigned trial = 0; trial &lt; warmup + samples; ++trial) {
+        hsa_signal_store_relaxed(complete, 1);
+        // One dispatch at a time; timestamp sums exclude host-side waits and submission.
+        uint64_t index = hsa_queue_add_write_index_relaxed(queue, 1);
+        hsa_kernel_dispatch_packet_t *packet = queue-&gt;base_address;
+        packet += index &amp; (queue-&gt;size - 1);
+        packet-&gt;setup = 1 &lt;&lt; HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+        packet-&gt;workgroup_size_x = 32;
+        packet-&gt;grid_size_x = rows * 32;
+        packet-&gt;workgroup_size_y = packet-&gt;workgroup_size_z = 1;
+        packet-&gt;grid_size_y = packet-&gt;grid_size_z = 1;
+        packet-&gt;private_segment_size = 0;
+        packet-&gt;group_segment_size = 0;
+        packet-&gt;kernel_object = kernel;
+        packet-&gt;kernarg_address = args;
+        packet-&gt;completion_signal = complete;
+        __atomic_store_n(&amp;packet-&gt;header, header, __ATOMIC_RELEASE);
+        hsa_signal_store_relaxed(queue-&gt;doorbell_signal, index);
+        if (hsa_signal_wait_scacquire(complete, HSA_SIGNAL_CONDITION_EQ, 0,
+                                      5 * frequency, HSA_WAIT_STATE_BLOCKED) != 0) {
+            fputs(&quot;GPU dispatch timed out\n&quot;, stderr);
+            return EXIT_FAILURE;
+        }
+        hsa_amd_profiling_dispatch_time_t time;
+        CHECK(hsa_amd_profiling_get_dispatch_time(gpu, complete, &amp;time));
+        if (trial &gt;= warmup) {
+            if (time.end &lt;= time.start)
+                return EXIT_FAILURE;
+            times[trial - warmup] = (time.end - time.start) * 1e6 / frequency;
+        }
+    }
+    qsort(times, samples, sizeof(times[0]), compare);
+
+    unsigned bad_ids;
+    double error;
+    verify_and_save(inputs, outputs, rows, argv[3], &amp;bad_ids, &amp;error);
+    printf(&quot;%u,%u,%.3f,%.3f,%.3f,%u,%.6g\n&quot;, rows, mode, times[0],
+           times[samples/2], times[samples-1], bad_ids, error);
+    CHECK(hsa_queue_destroy(queue));
+    CHECK(hsa_signal_destroy(complete));
+    CHECK(hsa_memory_free(outputs));
+    CHECK(hsa_memory_free(inputs));
+    CHECK(hsa_memory_free(args));
+    CHECK(hsa_executable_destroy(executable));
+    CHECK(hsa_code_object_reader_destroy(reader));
+    fclose(object);
+    CHECK(hsa_shut_down());
+    return EXIT_SUCCESS;
+}
+</code></pre></details>
+<details><summary>build-astra-tree.py</summary><button type="button" data-source="build-astra-tree.py">Télécharger build-astra-tree.py</button><pre><code id="build-astra-tree.py">&quot;&quot;&quot;Insert an Astra-written update block into the existing checked router.&quot;&quot;&quot;
+from pathlib import Path
+import sys
+
+source = Path(sys.argv[1]).read_text()
+update = Path(sys.argv[2]).read_text().strip()
+begin = source.index(&#x27;    // One top-k pass:&#x27;)
+end = source.index(&quot;    s_add_u32 s8, s8, 1&quot;, begin)
+kernel = [
+    &#x27;    // The local max tree has root v33 and eight leaves v40 through v47.&#x27;,
+    *(f&#x27;    v_mov_b32 v{40+i}, v{4+i}&#x27; for i in range(8)),
+    *(f&#x27;    v_max_u32 v{32+i}, v{32+2*i}, v{33+2*i}&#x27; for i in range(7, 0, -1)),
+    &#x27;    v_mov_b32 v20, 0&#x27;,
+    &#x27;    s_mov_b32 s8, 0&#x27;,
+    &#x27;.Lselect:&#x27;,
+    &#x27;    v_mov_b32 v14, v33&#x27;,
+]
+a = source.index(&#x27;    v_max_u32_dpp&#x27;, begin)
+b = source.index(&quot;    // Clear just&quot;, a)
+kernel += source[a:b].rstrip().splitlines()
+kernel += [
+    &quot;    // Decode the winning expert into its owner lane and leaf.&quot;,
+    &quot;    v_readfirstlane_b32 s9, v14&quot;,
+    &quot;    s_not_b32 s9, s9&quot;,
+    &quot;    s_and_b32 s12, s9, 31&quot;,
+    &quot;    s_bfe_u32 s9, s9, 0x30005&quot;,
+    &quot;    s_add_u32 s9, s9, 8&quot;,
+    &quot;    v_cmp_eq_u32_e32 vcc_lo, s12, v0&quot;,
+    &quot;    s_and_saveexec_b32 s11, vcc_lo&quot;,
+    &quot;    // Start of Astra&#x27;s tree update.&quot;,
+    *update.splitlines(),
+    &quot;    // End of Astra&#x27;s tree update.&quot;,
+    &quot;    s_mov_b32 exec_lo, s11&quot;,
+]
+result = source[:begin] + &#x27;\n&#x27;.join(kernel) + &#x27;\n&#x27; + source[end:]
+result = result.replace(&#x27;.amdhsa_next_free_vgpr 24&#x27;, &#x27;.amdhsa_next_free_vgpr 48&#x27;)
+result = result.replace(&#x27;.amdhsa_next_free_sgpr 12&#x27;, &#x27;.amdhsa_next_free_sgpr 14&#x27;)
+Path(sys.argv[3]).write_text(result)
+</code></pre></details>
+<details><summary>campaign-astra-tree.sh</summary><button type="button" data-source="campaign-astra-tree.sh">Télécharger campaign-astra-tree.sh</button><pre><code id="campaign-astra-tree.sh">#!/usr/bin/env bash
+set -euo pipefail
+
+root=${HSA_SYSROOT:-/tmp/rdna3-softmax-rgp/sys/usr}
+lib=&quot;$root/lib/x86_64-linux-gnu&quot;
+export LD_LIBRARY_PATH=&quot;$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}&quot;
+python3 build-astra-tree.py route-top8-relative.s astra-update.s route-top8-astra-tree.s
+for f in route-top8-relative.s route-top8-astra-tree.s; do
+    clang -target amdgcn-amd-amdhsa -mcpu=gfx1103 -c &quot;$f&quot; -o &quot;${f%.s}.o&quot;
+    ld.lld -shared &quot;${f%.s}.o&quot; -o &quot;${f%.s}.hsaco&quot;
+done
+clang -O2 -Wall -Wextra -Werror -I &quot;$root/include&quot; route-hsa-tree.c -L &quot;$lib&quot; \
+    -Wl,-rpath-link,&quot;$lib&quot; -lhsa-runtime64 -lm -o route-hsa
+mkdir -p astra-tree-outputs
+printf &#x27;round,variant,rows,fixture,min_us,median_us,max_us,oracle_id_differences,max_abs_common_weight_error\n&#x27;
+for mode in 1 2; do
+    for v in relative astra-tree; do
+        printf &#x27;0,%s,%s\n&#x27; &quot;$v&quot; &quot;$(timeout -k 2 15 ./route-hsa 32 &quot;$mode&quot; &quot;astra-tree-outputs/$v-32-$mode.bin&quot; &quot;route-top8-$v.hsaco&quot;)&quot;
+    done
+    cmp &quot;astra-tree-outputs/relative-32-$mode.bin&quot; &quot;astra-tree-outputs/astra-tree-32-$mode.bin&quot;
+done
+for round in 1 2 3 4 5; do
+    if ((round % 2)); then order=(relative astra-tree); else order=(astra-tree relative); fi
+    for n in 1 32 256 1024; do
+        for v in &quot;${order[@]}&quot;; do
+            printf &#x27;%s,%s,%s\n&#x27; &quot;$round&quot; &quot;$v&quot; &quot;$(timeout -k 2 15 ./route-hsa &quot;$n&quot; 0 &quot;astra-tree-outputs/$v-$n-0.bin&quot; &quot;route-top8-$v.hsaco&quot;)&quot;
+        done
+        cmp &quot;astra-tree-outputs/relative-$n-0.bin&quot; &quot;astra-tree-outputs/astra-tree-$n-0.bin&quot;
+    done
+done
+</code></pre></details>
+<details><summary>analyse-astra-tree.py</summary><button type="button" data-source="analyse-astra-tree.py">Télécharger analyse-astra-tree.py</button><pre><code id="analyse-astra-tree.py">&quot;&quot;&quot;Reproduce the paired max-tree comparison from the campaign CSV and outputs.&quot;&quot;&quot;
+import csv
+from collections import defaultdict
+from pathlib import Path
+from statistics import median
+import sys
+
+root = Path(sys.argv[1])
+groups = defaultdict(dict)
+names = (&#x27;relative&#x27;, &#x27;astra-tree&#x27;)
+for row in csv.DictReader((root / &#x27;astra-tree-results.csv&#x27;).open()):
+    variant, count, mode, r = row[&#x27;variant&#x27;], int(row[&#x27;rows&#x27;]), int(row[&#x27;fixture&#x27;]), int(row[&#x27;round&#x27;])
+    samples = [float(row[key]) for key in (&#x27;min_us&#x27;, &#x27;median_us&#x27;, &#x27;max_us&#x27;)]
+    g = groups[mode, count, variant]
+    if (r in g or int(row[&#x27;oracle_id_differences&#x27;]) or
+        float(row[&#x27;max_abs_common_weight_error&#x27;]) &gt; 0.00025 or
+        not 0 &lt; samples[0] &lt;= samples[1] &lt;= samples[2]):
+        raise ValueError(f&#x27;Invalid result: {row}&#x27;)
+    g[r] = samples[1]
+cases = [(0,n) for n in (1,32,256,1024)] + [(1,32), (2,32)]
+if set(groups) != {(mode,n,v) for mode,n in cases for v in names}:
+    raise ValueError(&#x27;Campaign cases do not match the defined protocol&#x27;)
+for mode, n in cases:
+    first, second = [(root / &#x27;astra-tree-outputs&#x27; / f&#x27;{v}-{n}-{mode}.bin&#x27;).read_bytes() for v in names]
+    if len(first) != n * 64 or first != second:
+        raise ValueError(f&#x27;Invalid payload for mode {mode} with {n} rows&#x27;)
+    expected = {0} if mode else set(range(1,6))
+    if any(set(groups[mode,n,v]) != expected for v in names):
+        raise ValueError(f&#x27;Missing passages for mode {mode}, n={n}&#x27;)
+print(&#x27;## Validation&#x27;)
+print()
+print(&#x27;44 passages validés. Six paires de sorties archivées identiques octet pour octet.&#x27;)
+print()
+print(&#x27;| Tokens | Indirect µs | Arbre Astra µs | Arbre / indirect médian | Intervalle des rapports |&#x27;)
+print(&#x27;| ---: | ---: | ---: | ---: | ---: |&#x27;)
+for mode, n in cases:
+    if mode:
+        continue
+    a, b = [groups[mode,n,v] for v in names]
+    pairs = [b[i]/a[i] for i in sorted(a)]
+    print(f&#x27;| {n} | {median(a.values()):.3f} | {median(b.values()):.3f} | {median(pairs):.3f} | {min(pairs):.3f} à {max(pairs):.3f} |&#x27;)
+</code></pre></details>
+</main><script>
+for (const button of document.querySelectorAll('button[data-source]')) {
+  button.addEventListener('click', () => {
+    const name = button.dataset.source;
+    const source = document.getElementById(name).textContent;
+    const url = URL.createObjectURL(new Blob([source], {type:'text/plain;charset=utf-8'}));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
+</script></html>

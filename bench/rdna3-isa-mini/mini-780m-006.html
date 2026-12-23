@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini 006 — Autour de la capacité du L2</title>
+<style>
+:root { color-scheme: dark; font: 17px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 860px; margin: auto; padding: 3rem 1.25rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: .4rem 0 1rem; }
+h2 { margin-top: 2rem; }
+small, dt { color: #b7c5d6; }
+strong, a { color: #90e9ce; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; }
+dl div, pre { background: #1c2531; padding: .85rem 1rem; border-radius: .55rem; }
+dd { margin: 0; font-size: 1.25rem; font-weight: 650; }
+pre { overflow: auto; font-size: .85rem; }
+summary { cursor: pointer; color: #90e9ce; }
+details { margin: 1rem 0; }
+.asm .comment { color: #a6b5c8; font-style: italic; }
+.asm .directive { color: #d6adff; }
+.asm .label { color: #f7d58a; font-weight: 650; }
+.asm .register { color: #8ed3ff; }
+.asm .number { color: #ffba97; }
+.asm .opcode { color: #90e9ce; }
+#isa-search { display: block; width: min(100%, 34rem); box-sizing: border-box; padding: .65rem; margin-top: .4rem; font: inherit; border: 1px solid #71839b; border-radius: .4rem; }
+#isa-list h3 { overflow-wrap: anywhere; color: #90e9ce; }
+#isa-list li { margin-bottom: 1.5rem; }
+table { border-collapse: collapse; }
+th, td { padding: .5rem; border-bottom: 1px solid #435872; text-align: left; }
+.source .comment { color: #a6b5c8; font-style: italic; }
+.source .string, .source .number { color: #ffba97; }
+.source .directive, .source .keyword { color: #d6adff; }
+.source .instruction { color: #90e9ce; }
+</style>
+<main>
+<nav><a href="mini-780m.html">Rapport principal</a><p><a href="mini-780m-003.html">Une wave</a> · <a href="mini-780m-004.html">Plusieurs waves dans un groupe</a> · <a href="mini-780m-005.html">Plusieurs groupes et fin de vecteur</a> · <a href="mini-780m-006.html">Autour de la capacité du L2</a> · <a href="mini-780m-007.html">Grands vecteurs en RAM</a></p></nav>
+<h1>Mini 006 · Autour de la capacité du L2</h1>
+<p>Chaque lane active lit <code>a[i]</code> et <code>b[i]</code> en RAM et écrit leur somme modulo 2³² dans <code>out[i]</code>. Le CPU vérifie chaque élément après le signal de fin HSA.</p>
+<p>KFD expose un L2 de 2 Mio. Les deux entrées et la sortie totalisent nominalement 12 octets par élément. Les deux tailles testées encadrent 2 Mio de quatre octets en dessous et huit octets au-dessus. C’est une comparaison de tailles allouées. Le trafic et la résidence effective en cache restent à mesurer.</p>
+<h2>Validation sur le Radeon 780M</h2>
+<table><thead><tr><th>Éléments</th><th>Grille</th><th>Groupe</th><th>Octets alloués aux tableaux</th><th>Erreurs</th></tr></thead><tbody><tr><td>174762</td><td>174848</td><td>256</td><td>2097144</td><td>0</td></tr><tr><td>174763</td><td>174848</td><td>256</td><td>2097156</td><td>0</td></tr></tbody></table>
+<h2>Ce qui change avec N</h2>
+<p>Le même code s’exécute pour les cinq paliers. Le lanceur règle la grille et le groupe. Le kernel calcule <code>i = group_id_x * 256 + local_id_x</code>, puis masque les lanes dont l’indice dépasse le dernier élément. Les résultats vérifient la géométrie et les sommes. Les temps et le trafic mémoire restent à mesurer.</p>
+<p>La LDS sert quand des work-items réutilisent ou échangent des données dans un groupe. Ici, chaque entrée est lue une fois et la taille LDS n’impose aucun palier. KFD expose 0 Kio de GDS sur mini. Les seuils de caches, de LDS et de transfert hôte sont des sujets de microtests distincts. <a href="architecture-780m.html">Architecture et relevés KFD</a></p>
+<h2>Kernel assembleur commenté</h2>
+<p>Code complet de <code>vector-add.s</code>, y compris le descripteur HSA.</p>
+<pre class="source"><code><span class="comment">// HSA wave32. s[0:1] = kernarg, s2 = group_id_x, v0 = local_id_x.</span>
+<span class="comment">// Le lanceur utilise un pas fixe de 256 éléments par groupe.</span>
+<span class="directive">.text</span>
+<span class="directive">.p2align</span> <span class="number">8</span>
+<span class="directive">.globl</span> vector_add
+<span class="directive">.type</span> vector_add,@function
+vector_add:
+<span class="comment">// Charge les arguments HSA par le chemin scalaire. Les adresses sont communes à la wave.</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-s_load_b128">    s_load_b128</a></span> s[<span class="number">4</span>:<span class="number">7</span>], s[<span class="number">0</span>:<span class="number">1</span>], <span class="number">0</span>   <span class="comment">// Pointeurs a et b</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-1">    s_load_b64</a></span> s[<span class="number">8</span>:<span class="number">9</span>], s[<span class="number">0</span>:<span class="number">1</span>], <span class="number">16</span>   <span class="comment">// Pointeur out</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-s_load_b32">    s_load_b32</a></span> s10, s[<span class="number">0</span>:<span class="number">1</span>], <span class="number">24</span>      <span class="comment">// Nombre d’éléments</span>
+<span class="comment">// Calcule la base du groupe. Le matériel fournit le groupe dans s2 et l’indice local dans v0.</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-s_lshl_b32">    s_lshl_b32</a></span> s3, s2, <span class="number">8</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-v_add_u32">    v_add_u32</a></span> v0, s3, v0            <span class="comment">// i = group_id_x * 256 + local_id_x</span>
+<span class="comment">// Attend les trois lectures scalaires avant d’utiliser leurs résultats.</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-2">    s_waitcnt</a></span> lgkmcnt(<span class="number">0</span>)
+<span class="instruction"><a href="instructions-rdna3.html#isa-v_cmpx_gt_u32">    v_cmpx_gt_u32</a></span> s10, v0           <span class="comment">// EXEC garde les lanes où n &gt; i</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-lshlrev">    v_lshlrev_b32</a></span> v1, <span class="number">2</span>, v0         <span class="comment">// Déplacement en octets</span>
+<span class="comment">// Les deux lectures sont asynchrones. v1 contient le déplacement propre à chaque lane.</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-global_load_b32">    global_load_b32</a></span> v2, v1, s[<span class="number">4</span>:<span class="number">5</span>]
+<span class="instruction"><a href="instructions-rdna3.html#isa-global_load_b32">    global_load_b32</a></span> v3, v1, s[<span class="number">6</span>:<span class="number">7</span>]
+<span class="comment">// Attend les valeurs avant de les additionner, puis attend la fin de l’écriture.</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-7">    s_waitcnt</a></span> vmcnt(<span class="number">0</span>)
+<span class="instruction"><a href="instructions-rdna3.html#isa-v_add_u32">    v_add_u32</a></span> v4, v2, v3
+<span class="instruction"><a href="instructions-rdna3.html#isa-6">    global_store_b32</a></span> v1, v4, s[<span class="number">8</span>:<span class="number">9</span>]
+<span class="instruction"><a href="instructions-rdna3.html#isa-8">    s_waitcnt_vscnt</a></span> null, <span class="number">0</span>
+<span class="instruction"><a href="instructions-rdna3.html#isa-9">    s_endpgm</a></span>
+<span class="directive">.size</span> vector_add, .-vector_add
+
+<span class="directive">.rodata</span>
+<span class="directive">.p2align</span> <span class="number">6</span>
+<span class="comment">// Décrit au runtime HSA les arguments, les registres d’entrée et le mode wave32.</span>
+<span class="directive">.amdhsa_kernel</span> vector_add
+<span class="directive">    .amdhsa_kernarg_size</span> <span class="number">28</span>
+<span class="directive">    .amdhsa_user_sgpr_kernarg_segment_ptr</span> <span class="number">1</span>
+<span class="directive">    .amdhsa_system_sgpr_workgroup_id_x</span> <span class="number">1</span>
+<span class="directive">    .amdhsa_next_free_vgpr</span> <span class="number">6</span>
+<span class="directive">    .amdhsa_next_free_sgpr</span> <span class="number">11</span>
+<span class="directive">    .amdhsa_system_vgpr_workitem_id</span> <span class="number">0</span>
+<span class="directive">    .amdhsa_wavefront_size32</span> <span class="number">1</span>
+<span class="directive">.end_amdhsa_kernel</span>
+</code></pre>
+<h2>Lanceur C commenté</h2>
+<p>Code complet de <code>vector-add.c</code>, de l’allocation en RAM à la vérification des résultats.</p>
+<pre class="source"><code><span class="directive">#include</span> &lt;hsa/hsa.h&gt;
+<span class="directive">#include</span> &lt;inttypes.h&gt;
+<span class="directive">#include</span> &lt;string.h&gt;
+<span class="directive">#include</span> &lt;stdio.h&gt;
+<span class="directive">#include</span> &lt;stdlib.h&gt;
+
+<span class="comment">// Affiche l’appel HSA en échec et le diagnostic du runtime.</span>
+<span class="directive">#define</span> CHECK(call) do { \
+    hsa_status_t status = (call); \
+    <span class="keyword">if</span> (status != HSA_STATUS_SUCCESS) { \
+        <span class="keyword">const</span> <span class="keyword">char</span> *description = <span class="string">&quot;unknown error&quot;</span>; \
+        hsa_status_string(status, &amp;description); \
+        fprintf(stderr, <span class="string">&quot;%s: %s\n&quot;</span>, #call, description); \
+        exit(EXIT_FAILURE); \
+    } \
+} <span class="keyword">while</span> (<span class="number">0</span>)
+
+<span class="comment">// Le statut INFO_BREAK arrête l’itération au premier agent GPU.</span>
+<span class="keyword">static</span> hsa_status_t find_gpu(hsa_agent_t agent, <span class="keyword">void</span> *result)
+{
+    hsa_device_type_t type;
+    CHECK(hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &amp;type));
+    <span class="keyword">if</span> (type != HSA_DEVICE_TYPE_GPU)
+        <span class="keyword">return</span> HSA_STATUS_SUCCESS;
+    *(hsa_agent_t *)result = agent;
+    <span class="keyword">return</span> HSA_STATUS_INFO_BREAK;
+}
+
+<span class="comment">// Cherche une région globale que HSA autorise pour les arguments du kernel.</span>
+<span class="keyword">static</span> hsa_status_t find_kernarg(hsa_region_t region, <span class="keyword">void</span> *result)
+{
+    hsa_region_segment_t segment;
+    <span class="keyword">uint32_t</span> flags;
+    CHECK(hsa_region_get_info(region, HSA_REGION_INFO_SEGMENT, &amp;segment));
+    <span class="keyword">if</span> (segment != HSA_REGION_SEGMENT_GLOBAL)
+        <span class="keyword">return</span> HSA_STATUS_SUCCESS;
+    CHECK(hsa_region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &amp;flags));
+    <span class="keyword">if</span> (!(flags &amp; HSA_REGION_GLOBAL_FLAG_KERNARG))
+        <span class="keyword">return</span> HSA_STATUS_SUCCESS;
+    *(hsa_region_t *)result = region;
+    <span class="keyword">return</span> HSA_STATUS_INFO_BREAK;
+}
+
+<span class="comment">// Les huit premiers octets contiennent le pointeur transmis au kernel.</span>
+<span class="comment">// Le champ value, situé dans la même allocation, sert de sortie au test.</span>
+<span class="comment">// Disposition ABI : trois adresses de 64 bits, suivies de N à l’octet 24.</span>
+<span class="keyword">struct</span> arguments {
+    <span class="keyword">uint64_t</span> a, b, out;
+    <span class="keyword">uint32_t</span> n;
+};
+
+<span class="keyword">int</span> main(<span class="keyword">int</span> argc, <span class="keyword">char</span> **argv)
+{
+    <span class="keyword">char</span> *end;
+    unsigned long requested = argc == <span class="number">2</span> ? strtoul(argv[<span class="number">1</span>], &amp;end, <span class="number">10</span>) : <span class="number">0</span>;
+    <span class="keyword">if</span> (requested == <span class="number">0</span> || requested &gt; <span class="number">10000000</span> || *end != &#x27;\<span class="number">0</span>&#x27;) {
+        fputs(<span class="string">&quot;Usage: ./vector-add N (1 à 10000000)\n&quot;</span>, stderr);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+    <span class="keyword">uint32_t</span> n = (<span class="keyword">uint32_t</span>)requested;
+    CHECK(hsa_init());
+    hsa_agent_t gpu = {<span class="number">0</span>};
+    hsa_region_t region = {<span class="number">0</span>};
+    <span class="keyword">if</span> (hsa_iterate_agents(find_gpu, &amp;gpu) != HSA_STATUS_INFO_BREAK ||
+        hsa_agent_iterate_regions(gpu, find_kernarg, &amp;region) != HSA_STATUS_INFO_BREAK) {
+        fputs(<span class="string">&quot;GPU or kernarg region unavailable\n&quot;</span>, stderr);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+
+    <span class="keyword">char</span> name[<span class="number">64</span>];
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_NAME, name));
+    printf(<span class="string">&quot;GPU: %s\n&quot;</span>, name);
+    <span class="keyword">if</span> (strcmp(name, <span class="string">&quot;gfx1103&quot;</span>) != <span class="number">0</span>)
+        <span class="keyword">return</span> EXIT_FAILURE;
+
+    <span class="comment">// Charge et fige le binaire AMDGPU pour obtenir le descripteur du kernel.</span>
+    FILE *object = fopen(<span class="string">&quot;vector-add.hsaco&quot;</span>, <span class="string">&quot;rb&quot;</span>);
+    <span class="keyword">if</span> (!object) {
+        perror(<span class="string">&quot;vector-add.hsaco&quot;</span>);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+    hsa_code_object_reader_t reader;
+    hsa_executable_t executable;
+    hsa_executable_symbol_t symbol;
+    hsa_profile_t profile;
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_PROFILE, &amp;profile));
+    CHECK(hsa_code_object_reader_create_from_file(fileno(object), &amp;reader));
+    CHECK(hsa_executable_create_alt(profile, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                    NULL, &amp;executable));
+    CHECK(hsa_executable_load_agent_code_object(executable, gpu, reader, NULL, NULL));
+    CHECK(hsa_executable_freeze(executable, NULL));
+    CHECK(hsa_executable_get_symbol_by_name(executable, <span class="string">&quot;vector_add.kd&quot;</span>, &amp;gpu, &amp;symbol));
+
+    <span class="comment">// Récupère l’adresse du descripteur et initialise la sortie à zéro.</span>
+    <span class="keyword">uint64_t</span> kernel;
+    CHECK(hsa_executable_symbol_get_info(symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &amp;kernel));
+    <span class="keyword">void</span> *allocation;
+    CHECK(hsa_memory_allocate(region, sizeof(<span class="keyword">struct</span> arguments), &amp;allocation));
+    <span class="keyword">struct</span> arguments *args = allocation;
+<span class="comment">// Une allocation HSA partagée contient les trois tableaux contigus en RAM système.</span>
+    <span class="keyword">void</span> *buffers;
+    CHECK(hsa_memory_allocate(region, <span class="number">3</span> * n * sizeof(<span class="keyword">uint32_t</span>), &amp;buffers));
+    <span class="keyword">uint32_t</span> *a = buffers;
+    <span class="keyword">uint32_t</span> *b = a + n;
+    <span class="keyword">uint32_t</span> *out = b + n;
+<span class="comment">// Transmet leurs adresses au GPU et initialise les deux vecteurs et la sortie.</span>
+    args-&gt;a = (<span class="keyword">uintptr_t</span>)a;
+    args-&gt;b = (<span class="keyword">uintptr_t</span>)b;
+    args-&gt;out = (<span class="keyword">uintptr_t</span>)out;
+    args-&gt;n = n;
+    <span class="keyword">for</span> (<span class="keyword">uint32_t</span> i = <span class="number">0</span>; i &lt; n; ++i) {
+        a[i] = i * <span class="number">31</span> + <span class="number">1</span>;
+        b[i] = i * <span class="number">7</span> + <span class="number">3</span>;
+        out[i] = <span class="number">0</span>;
+    }
+
+    <span class="comment">// Crée une file HSA à producteur unique et un signal de fin initialisé à 1.</span>
+    <span class="keyword">uint32_t</span> queue_size;
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_QUEUE_MIN_SIZE, &amp;queue_size));
+    hsa_queue_t *queue;
+    CHECK(hsa_queue_create(gpu, queue_size, HSA_QUEUE_TYPE_SINGLE, NULL, NULL, <span class="number">0</span>, <span class="number">0</span>, &amp;queue));
+    hsa_signal_t complete;
+    CHECK(hsa_signal_create(<span class="number">1</span>, <span class="number">0</span>, NULL, &amp;complete));
+
+    <span class="comment">// Réserve un emplacement dans la file circulaire.</span>
+    <span class="keyword">uint64_t</span> index = hsa_queue_add_write_index_relaxed(queue, <span class="number">1</span>);
+    hsa_kernel_dispatch_packet_t *packet = queue-&gt;base_address;
+    packet += index &amp; (queue-&gt;size - <span class="number">1</span>);
+    packet-&gt;setup = <span class="number">1</span> &lt;&lt; HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+    packet-&gt;workgroup_size_x = packet-&gt;workgroup_size_y = packet-&gt;workgroup_size_z = <span class="number">1</span>;
+    packet-&gt;grid_size_x = packet-&gt;grid_size_y = packet-&gt;grid_size_z = <span class="number">1</span>;
+<span class="comment">// Au-delà de 256 éléments, arrondit la grille à un multiple de 256.</span>
+    <span class="comment">// Le kernel désactive les lanes dont l’indice est supérieur ou égal à N.</span>
+    packet-&gt;workgroup_size_x = n &lt;= <span class="number">256</span> ? n : <span class="number">256</span>;
+    packet-&gt;grid_size_x = n &lt;= <span class="number">256</span> ? n : ((n + <span class="number">255</span>) / <span class="number">256</span>) * <span class="number">256</span>;
+    packet-&gt;private_segment_size = packet-&gt;group_segment_size = <span class="number">0</span>;
+    packet-&gt;kernel_object = kernel;
+    packet-&gt;kernarg_address = args;
+    packet-&gt;completion_signal = complete;
+    <span class="comment">// Demande des clôtures mémoire à portée système pour le passage CPU/GPU.</span>
+    uint16_t header = (HSA_PACKET_TYPE_KERNEL_DISPATCH &lt;&lt; HSA_PACKET_HEADER_TYPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+    <span class="comment">// Publie le paquet avec un store release avant de notifier la file GPU.</span>
+    __atomic_store_n(&amp;packet-&gt;header, header, __ATOMIC_RELEASE);
+    hsa_signal_store_relaxed(queue-&gt;doorbell_signal, index);
+
+    <span class="comment">// Convertit les cinq secondes en ticks HSA pour borner l’attente du signal.</span>
+    <span class="keyword">uint64_t</span> frequency;
+    CHECK(hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &amp;frequency));
+    <span class="keyword">if</span> (hsa_signal_wait_scacquire(complete, HSA_SIGNAL_CONDITION_EQ, <span class="number">0</span>,
+                                  <span class="number">5</span> * frequency, HSA_WAIT_STATE_BLOCKED) != <span class="number">0</span>) {
+        fputs(<span class="string">&quot;GPU dispatch timed out\n&quot;</span>, stderr);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+<span class="comment">// Vérifie chaque élément après le signal de fin et la synchronisation acquire.</span>
+    <span class="keyword">uint32_t</span> mismatches = <span class="number">0</span>;
+    <span class="keyword">for</span> (<span class="keyword">uint32_t</span> i = <span class="number">0</span>; i &lt; n; ++i)
+        mismatches += out[i] != a[i] + b[i];
+    printf(<span class="string">&quot;N=%&quot;</span> PRIu32 <span class="string">&quot; grid=%&quot;</span> PRIu32 <span class="string">&quot; group=%u errors=%&quot;</span> PRIu32 <span class="string">&quot;\n&quot;</span>,
+           n, packet-&gt;grid_size_x, packet-&gt;workgroup_size_x, mismatches);
+    CHECK(hsa_queue_destroy(queue));
+    CHECK(hsa_signal_destroy(complete));
+    CHECK(hsa_memory_free(buffers));
+    CHECK(hsa_memory_free(args));
+    CHECK(hsa_executable_destroy(executable));
+    CHECK(hsa_code_object_reader_destroy(reader));
+    fclose(object);
+    CHECK(hsa_shut_down());
+    <span class="keyword">return</span> mismatches == <span class="number">0</span> ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+</code></pre>
+<h2>Reproduction</h2>
+<p>Copier les deux listings dans <code>vector-add.s</code> et <code>vector-add.c</code> pour compiler. Réutiliser le répertoire <code>sys</code> du <a href="mini-780m.html">premier essai HSA</a>.</p>
+<pre><code>lib="$PWD/sys/usr/lib/x86_64-linux-gnu"
+export LD_LIBRARY_PATH="$lib"
+clang -target amdgcn-amd-amdhsa -mcpu=gfx1103 -c vector-add.s -o vector-add.o
+ld.lld -shared vector-add.o -o vector-add.hsaco
+clang -Wall -Wextra -Werror -I sys/usr/include vector-add.c -L "$lib" -Wl,-rpath-link,"$lib" -lhsa-runtime64 -o vector-add
+./vector-add 174762
+./vector-add 174763
+</code></pre>
+</main></html>

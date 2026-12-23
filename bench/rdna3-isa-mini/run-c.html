@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>run.c — lanceur HSA</title>
+<style>
+:root { color-scheme: dark; font: 17px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 860px; margin: auto; padding: 3rem 1.25rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: .4rem 0 1rem; }
+h2 { margin-top: 2rem; }
+small, dt { color: #b7c5d6; }
+strong, a { color: #90e9ce; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; }
+dl div, pre { background: #1c2531; padding: .85rem 1rem; border-radius: .55rem; }
+dd { margin: 0; font-size: 1.25rem; font-weight: 650; }
+pre { overflow: auto; font-size: .85rem; }
+summary { cursor: pointer; color: #90e9ce; }
+details { margin: 1rem 0; }
+.asm .comment { color: #a6b5c8; font-style: italic; }
+.asm .directive { color: #d6adff; }
+.asm .label { color: #f7d58a; font-weight: 650; }
+.asm .register { color: #8ed3ff; }
+.asm .number { color: #ffba97; }
+.asm .opcode { color: #90e9ce; }
+#isa-search { display: block; width: min(100%, 34rem); box-sizing: border-box; padding: .65rem; margin-top: .4rem; font: inherit; border: 1px solid #71839b; border-radius: .4rem; }
+#isa-list h3 { overflow-wrap: anywhere; color: #90e9ce; }
+#isa-list li { margin-bottom: 1.5rem; }
+.source .comment { color: #a6b5c8; font-style: italic; }
+.source .string, .source .number { color: #ffba97; }
+.source .directive, .source .keyword { color: #d6adff; }
+.source .type { color: #8ed3ff; }
+.source .function { color: #90e9ce; }
+</style>
+<main>
+<nav><a href="mini-780m.html">Retour au rapport Radeon 780M</a></nav>
+<h1>Le lanceur HSA <code>run.c</code></h1>
+<p>Ce programme charge <code>store.hsaco</code> sur le GPU <code>gfx1103</code>, lance un work-item et vérifie le marqueur écrit par le kernel. <a href="run.c">Ouvrir le fichier C</a></p>
+<h2>Du chargement à la vérification</h2>
+<ol>
+<li><strong>Initialisation.</strong> Le lanceur interroge HSA pour trouver un GPU et une région mémoire utilisable pour les arguments. Il vérifie que le GPU sélectionné est bien un <code>gfx1103</code>.</li>
+<li><strong>Préparation.</strong> Il charge le code objet, cherche le symbole <code>store_marker.kd</code> et alloue les arguments. Les huit premiers octets portent l’adresse du champ <code>value</code>, que le CPU initialise à zéro.</li>
+<li><strong>Soumission.</strong> Il règle la grille et le groupe à un seul work-item, remplit le paquet HSA, puis publie son en-tête avec un accès atomique release. L’écriture du signal <code>doorbell</code> notifie le GPU.</li>
+<li><strong>Synchronisation.</strong> Le signal de fin part de 1. Le CPU attend zéro avec une lecture acquire et un délai de cinq secondes. Les clôtures système demandées dans le paquet permettent la visibilité des accès entre CPU et GPU.</li>
+<li><strong>Validation.</strong> Le programme compare la valeur relue à <code>0x1234abcd</code>. Il renvoie un code d’échec en cas d’écart ou d’erreur HSA.</li>
+</ol>
+<h2>Source commenté</h2>
+<pre class="source"><code><span class="directive">#include</span> &lt;hsa/hsa.h&gt;
+<span class="directive">#include</span> &lt;inttypes.h&gt;
+<span class="directive">#include</span> &lt;string.h&gt;
+<span class="directive">#include</span> &lt;stdio.h&gt;
+<span class="directive">#include</span> &lt;stdlib.h&gt;
+
+<span class="comment">// Affiche l’appel HSA en échec et le diagnostic du runtime.</span>
+<span class="directive">#define</span> <span class="function">CHECK</span>(call) do { \
+    <span class="type">hsa_status_t</span> status = (call); \
+    <span class="keyword">if</span> (status != HSA_STATUS_SUCCESS) { \
+        <span class="keyword">const</span> <span class="keyword">char</span> *description = <span class="string">&quot;unknown error&quot;</span>; \
+        <span class="function">hsa_status_string</span>(status, &amp;description); \
+        fprintf(stderr, <span class="string">&quot;%s: %s\n&quot;</span>, #call, description); \
+        exit(EXIT_FAILURE); \
+    } \
+} <span class="keyword">while</span> (<span class="number">0</span>)
+
+<span class="comment">// Le statut INFO_BREAK arrête l’itération au premier agent GPU.</span>
+<span class="keyword">static</span> <span class="type">hsa_status_t</span> find_gpu(<span class="type">hsa_agent_t</span> agent, <span class="keyword">void</span> *result)
+{
+    <span class="type">hsa_device_type_t</span> type;
+    <span class="function">CHECK</span>(<span class="function">hsa_agent_get_info</span>(agent, HSA_AGENT_INFO_DEVICE, &amp;type));
+    <span class="keyword">if</span> (type != HSA_DEVICE_TYPE_GPU)
+        <span class="keyword">return</span> HSA_STATUS_SUCCESS;
+    *(<span class="type">hsa_agent_t</span> *)result = agent;
+    <span class="keyword">return</span> HSA_STATUS_INFO_BREAK;
+}
+
+<span class="comment">// Cherche une région globale que HSA autorise pour les arguments du kernel.</span>
+<span class="keyword">static</span> <span class="type">hsa_status_t</span> find_kernarg(<span class="type">hsa_region_t</span> region, <span class="keyword">void</span> *result)
+{
+    <span class="type">hsa_region_segment_t</span> segment;
+    <span class="type">uint32_t</span> flags;
+    <span class="function">CHECK</span>(<span class="function">hsa_region_get_info</span>(region, HSA_REGION_INFO_SEGMENT, &amp;segment));
+    <span class="keyword">if</span> (segment != HSA_REGION_SEGMENT_GLOBAL)
+        <span class="keyword">return</span> HSA_STATUS_SUCCESS;
+    <span class="function">CHECK</span>(<span class="function">hsa_region_get_info</span>(region, HSA_REGION_INFO_GLOBAL_FLAGS, &amp;flags));
+    <span class="keyword">if</span> (!(flags &amp; HSA_REGION_GLOBAL_FLAG_KERNARG))
+        <span class="keyword">return</span> HSA_STATUS_SUCCESS;
+    *(<span class="type">hsa_region_t</span> *)result = region;
+    <span class="keyword">return</span> HSA_STATUS_INFO_BREAK;
+}
+
+<span class="comment">// Les huit premiers octets contiennent le pointeur transmis au kernel.</span>
+<span class="comment">// Le champ value, situé dans la même allocation, sert de sortie au test.</span>
+<span class="keyword">struct</span> arguments {
+    <span class="type">uint64_t</span> address;
+    <span class="type">uint32_t</span> value;
+};
+
+<span class="keyword">int</span> main(<span class="keyword">void</span>)
+{
+    <span class="function">CHECK</span>(<span class="function">hsa_init</span>());
+    <span class="type">hsa_agent_t</span> gpu = {<span class="number">0</span>};
+    <span class="type">hsa_region_t</span> region = {<span class="number">0</span>};
+    <span class="keyword">if</span> (<span class="function">hsa_iterate_agents</span>(find_gpu, &amp;gpu) != HSA_STATUS_INFO_BREAK ||
+        <span class="function">hsa_agent_iterate_regions</span>(gpu, find_kernarg, &amp;region) != HSA_STATUS_INFO_BREAK) {
+        fputs(<span class="string">&quot;GPU or kernarg region unavailable\n&quot;</span>, stderr);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+
+    <span class="keyword">char</span> name[<span class="number">64</span>];
+    <span class="function">CHECK</span>(<span class="function">hsa_agent_get_info</span>(gpu, HSA_AGENT_INFO_NAME, name));
+    printf(<span class="string">&quot;GPU: %s\n&quot;</span>, name);
+    <span class="keyword">if</span> (strcmp(name, <span class="string">&quot;gfx1103&quot;</span>) != <span class="number">0</span>)
+        <span class="keyword">return</span> EXIT_FAILURE;
+
+    <span class="comment">// Charge et fige le binaire AMDGPU pour obtenir le descripteur du kernel.</span>
+    <span class="type">FILE</span> *object = fopen(<span class="string">&quot;store.hsaco&quot;</span>, <span class="string">&quot;rb&quot;</span>);
+    <span class="keyword">if</span> (!object) {
+        perror(<span class="string">&quot;store.hsaco&quot;</span>);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+    <span class="type">hsa_code_object_reader_t</span> reader;
+    <span class="type">hsa_executable_t</span> executable;
+    <span class="type">hsa_executable_symbol_t</span> symbol;
+    <span class="type">hsa_profile_t</span> profile;
+    <span class="function">CHECK</span>(<span class="function">hsa_agent_get_info</span>(gpu, HSA_AGENT_INFO_PROFILE, &amp;profile));
+    <span class="function">CHECK</span>(<span class="function">hsa_code_object_reader_create_from_file</span>(fileno(object), &amp;reader));
+    <span class="function">CHECK</span>(<span class="function">hsa_executable_create_alt</span>(profile, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                    NULL, &amp;executable));
+    <span class="function">CHECK</span>(<span class="function">hsa_executable_load_agent_code_object</span>(executable, gpu, reader, NULL, NULL));
+    <span class="function">CHECK</span>(<span class="function">hsa_executable_freeze</span>(executable, NULL));
+    <span class="function">CHECK</span>(<span class="function">hsa_executable_get_symbol_by_name</span>(executable, <span class="string">&quot;store_marker.kd&quot;</span>, &amp;gpu, &amp;symbol));
+
+    <span class="comment">// Récupère l’adresse du descripteur et initialise la sortie à zéro.</span>
+    <span class="type">uint64_t</span> kernel;
+    <span class="function">CHECK</span>(<span class="function">hsa_executable_symbol_get_info</span>(symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &amp;kernel));
+    <span class="keyword">void</span> *allocation;
+    <span class="function">CHECK</span>(<span class="function">hsa_memory_allocate</span>(region, sizeof(<span class="keyword">struct</span> arguments), &amp;allocation));
+    <span class="keyword">struct</span> arguments *args = allocation;
+    args-&gt;address = (<span class="type">uintptr_t</span>)&amp;args-&gt;value;
+    args-&gt;value = <span class="number">0</span>;
+
+    <span class="comment">// Crée une file HSA à producteur unique et un signal de fin initialisé à 1.</span>
+    <span class="type">uint32_t</span> queue_size;
+    <span class="function">CHECK</span>(<span class="function">hsa_agent_get_info</span>(gpu, HSA_AGENT_INFO_QUEUE_MIN_SIZE, &amp;queue_size));
+    <span class="type">hsa_queue_t</span> *queue;
+    <span class="function">CHECK</span>(<span class="function">hsa_queue_create</span>(gpu, queue_size, HSA_QUEUE_TYPE_SINGLE, NULL, NULL, <span class="number">0</span>, <span class="number">0</span>, &amp;queue));
+    <span class="type">hsa_signal_t</span> complete;
+    <span class="function">CHECK</span>(<span class="function">hsa_signal_create</span>(<span class="number">1</span>, <span class="number">0</span>, NULL, &amp;complete));
+
+    <span class="comment">// Réserve un emplacement dans la file circulaire et prépare un work-item.</span>
+    <span class="type">uint64_t</span> index = <span class="function">hsa_queue_add_write_index_relaxed</span>(queue, <span class="number">1</span>);
+    <span class="type">hsa_kernel_dispatch_packet_t</span> *packet = queue-&gt;base_address;
+    packet += index &amp; (queue-&gt;size - <span class="number">1</span>);
+    packet-&gt;setup = <span class="number">1</span> &lt;&lt; HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+    packet-&gt;workgroup_size_x = packet-&gt;workgroup_size_y = packet-&gt;workgroup_size_z = <span class="number">1</span>;
+    packet-&gt;grid_size_x = packet-&gt;grid_size_y = packet-&gt;grid_size_z = <span class="number">1</span>;
+    packet-&gt;private_segment_size = packet-&gt;group_segment_size = <span class="number">0</span>;
+    packet-&gt;kernel_object = kernel;
+    packet-&gt;kernarg_address = args;
+    packet-&gt;completion_signal = complete;
+    <span class="comment">// Demande des clôtures mémoire à portée système pour le passage CPU/GPU.</span>
+    <span class="type">uint16_t</span> header = (HSA_PACKET_TYPE_KERNEL_DISPATCH &lt;&lt; HSA_PACKET_HEADER_TYPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+    <span class="comment">// Publie le paquet avec un store release avant de notifier la file GPU.</span>
+    __atomic_store_n(&amp;packet-&gt;header, header, __ATOMIC_RELEASE);
+    <span class="function">hsa_signal_store_relaxed</span>(queue-&gt;doorbell_signal, index);
+
+    <span class="comment">// Convertit les cinq secondes en ticks HSA pour borner l’attente du signal.</span>
+    <span class="type">uint64_t</span> frequency;
+    <span class="function">CHECK</span>(<span class="function">hsa_system_get_info</span>(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &amp;frequency));
+    <span class="keyword">if</span> (<span class="function">hsa_signal_wait_scacquire</span>(complete, HSA_SIGNAL_CONDITION_EQ, <span class="number">0</span>,
+                                  <span class="number">5</span> * frequency, HSA_WAIT_STATE_BLOCKED) != <span class="number">0</span>) {
+        fputs(<span class="string">&quot;GPU dispatch timed out\n&quot;</span>, stderr);
+        <span class="keyword">return</span> EXIT_FAILURE;
+    }
+    <span class="comment">// Relit le marqueur après l’attente acquire, puis libère les ressources.</span>
+    <span class="type">uint32_t</span> value = args-&gt;value;
+    printf(<span class="string">&quot;GPU store: 0x%08&quot;</span> PRIx32 <span class="string">&quot; (expected 0x1234abcd)\n&quot;</span>, value);
+    <span class="function">CHECK</span>(<span class="function">hsa_queue_destroy</span>(queue));
+    <span class="function">CHECK</span>(<span class="function">hsa_signal_destroy</span>(complete));
+    <span class="function">CHECK</span>(<span class="function">hsa_memory_free</span>(args));
+    <span class="function">CHECK</span>(<span class="function">hsa_executable_destroy</span>(executable));
+    <span class="function">CHECK</span>(<span class="function">hsa_code_object_reader_destroy</span>(reader));
+    fclose(object);
+    <span class="function">CHECK</span>(<span class="function">hsa_shut_down</span>());
+    <span class="keyword">return</span> value == UINT32_C(<span class="number">0x1234abcd</span>) ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+</code></pre>
+</main>
+</html>

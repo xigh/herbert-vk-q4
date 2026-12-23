@@ -1,0 +1,134 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+// Packed activations [K/64,256,64]. Weights [N/128,K/BK,BK/D,128,D].
+// Paired FFN: one panel contains gate[0..64], up[0..64] at each depth.
+layout(binding=0) readonly buffer Input { uvec4 x[]; };
+layout(binding=1) readonly buffer Weight { uvec4 w[]; };
+#ifdef PAIR
+layout(binding=3) writeonly buffer Product { uvec4 product[]; };
+#else
+layout(binding=3) writeonly buffer Output { float y[]; };
+#endif
+layout(push_constant) uniform Params { uint m,n,k; };
+// A single workgroup consumes PANELS adjacent 128-column weight panels.
+// Keep the joint64 views used by decode. A is loaded once per K step.
+#define T (256*PANELS)
+#define STRIDE ((BK+8)/8)
+#define MAT(TY,U) coopmat<TY,gl_ScopeSubgroup,16,16,gl_MatrixUse##U>
+layout(local_size_x=T) in;
+#ifndef BUFS
+#define BUFS 1
+#endif
+#define ASIZE (256*STRIDE)
+#define BSIZE (PANELS*128*STRIDE)
+shared uvec4 a[BUFS*ASIZE],b[BUFS*BSIZE];
+uvec4 half_weights(uvec4 v) {
+    vec4 lo=uintBitsToFloat(v<<16u),hi=uintBitsToFloat(v&0xffff0000u);
+    uvec4 packed;
+    for(uint l=0;l<4;l++) packed[l]=packHalf2x16(vec2(lo[l],hi[l]));
+    return packed;
+}
+// A and B have an external K stride of 64. Read halves or quarters
+// without changing the order of the cooperative multiply-adds.
+uint src_idx(uint idx, uint depth, uint height){
+    return (depth/64*height+idx/(BK/8))*8+(depth%64)/8+idx%(BK/8);
+}
+uint adr(uint idx){return idx+idx/(BK/8);}
+void main(){
+    uint t=gl_LocalInvocationIndex;
+    uint first=gl_WorkGroupID.y*PANELS;
+#ifdef SWAP
+    uint sg=gl_SubgroupID/4;
+    uint r=gl_SubgroupID%4*64;
+#elif defined(STRIP)
+    uint sg=gl_SubgroupID%2+gl_SubgroupID/8*2;
+    uint r=gl_SubgroupID/2%4*64;
+#else
+    uint sg=gl_SubgroupID%(2*PANELS);
+    uint r=gl_SubgroupID/(2*PANELS)*64;
+#endif
+    uint p=sg/2, c=sg%2*64;
+    uint panel=first+p;
+    const uint AX=BK/(8*PANELS),BW=BK/16;
+    MAT(float,Accumulator) acc[4][4];
+    for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+        acc[i][j]=MAT(float,Accumulator)(0.);
+    uvec4 xx[AX],ww[BW];
+    uint wb=(first+t/256)*(16*k);
+    uint lane=t%256;
+#define LOAD_X(j,s) x[src_idx(t+(j)*T,s,256)]
+#if D == BK
+#define LOAD_W(j,s) w[wb+(s)*16+lane+(j)*256]
+#else
+#define LOAD_W(j,s) w[wb+src_idx(lane+(j)*256,s,128)]
+#endif
+    for(uint j=0;j<AX;j++) xx[j]=LOAD_X(j,0);
+    for(uint j=0;j<BW;j++) ww[j]=LOAD_W(j,0);
+    for(uint s=0;s<k;s+=BK){
+        uint next=min(s+BK,k-BK);
+        uint ab=(s/BK%BUFS)*ASIZE;
+        uint bb=(s/BK%BUFS)*BSIZE;
+        for(uint j=0;j<AX;j++){
+            a[ab+adr(t+j*T)]=xx[j];
+#ifndef LATE
+            xx[j]=LOAD_X(j,next);
+#endif
+        }
+        for(uint j=0;j<BW;j++){
+            b[bb+(t/256)*128*STRIDE+adr(lane+j*256)]=half_weights(ww[j]);
+#ifndef LATE
+            ww[j]=LOAD_W(j,next);
+#endif
+        }
+        barrier();
+#ifdef LATE
+        for(uint j=0;j<AX;j++) xx[j]=LOAD_X(j,next);
+        for(uint j=0;j<BW;j++) ww[j]=LOAD_W(j,next);
+#endif
+        for(uint z=0;z<BK;z+=16){
+            MAT(float16_t,A) left[4];
+            MAT(float16_t,B) right[4];
+            for(uint i=0;i<4;i++)
+                coopMatLoad(left[i],a,ab+(r+i*16)*STRIDE+z/8,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+            for(uint j=0;j<4;j++){
+#ifdef PAIR
+                uint column=c/2+j%2*16+j/2*64;
+#else
+                uint column=c+j*16;
+#endif
+                coopMatLoad(right[j],b,bb+(128*p+column)*STRIDE+z/8,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+            }
+#if defined(EARLY) && BUFS==1
+            if(z==BK-16) barrier();
+#endif
+            for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+#ifdef REVERSE
+                acc[j][i]=coopMatMulAdd(left[j],right[i],acc[j][i]);
+#else
+                acc[i][j]=coopMatMulAdd(left[i],right[j],acc[i][j]);
+#endif
+        }
+#if BUFS==1 && !defined(EARLY)
+        barrier();
+#endif
+    }
+#ifdef PAIR
+    for(uint i=0;i<4;i++) for(uint j=0;j<2;j++){
+        MAT(float,Accumulator) f=acc[i][j];
+        for(uint l=0;l<f.length();l++){
+            float gate=f[l];
+            f[l]=gate*acc[i][j+2][l]/(1.+exp(-gate));
+        }
+        MAT(float16_t,Accumulator) h=MAT(float16_t,Accumulator)(f);
+        uint dst=(panel*256+r+i*16)*8+c/16+j*2;
+        coopMatStore(h,product,dst,8,gl_CooperativeMatrixLayoutRowMajor);
+    }
+#else
+    for(uint i=0;i<4;i++) for(uint j=0;j<4;j++)
+        coopMatStore(acc[i][j],y,(r+i*16)*n+panel*128+c+j*16,n,gl_CooperativeMatrixLayoutRowMajor);
+#endif
+}

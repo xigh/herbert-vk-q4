@@ -1,0 +1,193 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+// Muse BF16 text projections. Adjacent workgroups consume the same W tile.
+// Specialization is limited to dimensions divisible by 256.
+#ifdef WMMA
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#pragma use_vulkan_memory_model
+#endif
+layout(binding=0) readonly buffer Input { vec4 x[]; };
+layout(binding=1) readonly buffer Weight { uvec4 w[]; };
+layout(binding=3) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint m,n,k; };
+#ifdef HALF_W
+vec4 even_bf(uvec4 v) { return vec4(unpackHalf2x16(v.x).x,unpackHalf2x16(v.y).x,unpackHalf2x16(v.z).x,unpackHalf2x16(v.w).x); }
+vec4 odd_bf(uvec4 v) { return vec4(unpackHalf2x16(v.x).y,unpackHalf2x16(v.y).y,unpackHalf2x16(v.z).y,unpackHalf2x16(v.w).y); }
+#else
+vec4 even_bf(uvec4 v) { return uintBitsToFloat(v<<16u); }
+vec4 odd_bf(uvec4 v) { return uintBitsToFloat(v&0xffff0000u); }
+#endif
+uvec4 weight_at(uint col,uint s) {
+#ifdef BLOCK_W
+    return w[(col/128)*(16*k)+(s/64)*1024+(col%128)*8+(s%64)/8];
+#else
+    return w[(col*k+s)/8];
+#endif
+}
+
+#ifdef WMMA
+// One subgroup computes RM x RN matrices of 16x16, accumulating in FP32.
+// W stays BF16 in memory. The shared tiles are FP16 for KHR on RADV.
+#define BM (16*RM*SM)
+#define BN (16*RN*SN)
+#define THREADS (32*SM*SN)
+#ifndef PITCH
+#define PITCH (BK+8)
+#endif
+#define MAT(T,U) coopmat<T,gl_ScopeSubgroup,16,16,gl_MatrixUse##U>
+layout(local_size_x=THREADS) in;
+#ifdef RTE
+shared f16vec4 a[BM*PITCH/4],b[BN*PITCH/4];
+#define UNIT 4
+#elif defined(VECTOR)
+shared uvec4 a[BM*PITCH/8],b[BN*PITCH/8];
+#define UNIT 8
+#else
+shared float16_t a[BM*PITCH],b[BN*PITCH];
+#define UNIT 1
+#endif
+void main(){
+    uint t=gl_LocalInvocationIndex;
+    uint row=gl_WorkGroupID.x*BM, col=gl_WorkGroupID.y*BN;
+    uint r=gl_SubgroupID/SN*(16*RM), c=gl_SubgroupID%SN*(16*RN);
+    MAT(float,Accumulator) acc[RM][RN];
+    for(uint i=0;i<RM;i++) for(uint j=0;j<RN;j++)
+        acc[i][j]=MAT(float,Accumulator)(0.);
+#ifdef PIPELINED
+    // Keep the next K slice in registers while the current slice is in LDS.
+    // The selected geometries divide both tiles evenly across the workgroup.
+    const uint AX=BM*BK/(8*THREADS), BW=BN*BK/(8*THREADS);
+    vec4 xp[AX],xq[AX];
+    uvec4 ww[BW];
+    for(uint j=0;j<AX;j++){
+        uint idx=t+j*THREADS,u=idx/(BK/8),v=idx%(BK/8)*8;
+        uint off=(min(row+u,m-1)*k+v)/4;
+        xp[j]=x[off]; xq[j]=x[off+1];
+    }
+    for(uint j=0;j<BW;j++){
+        uint idx=t+j*THREADS,u=idx/(BK/8),v=idx%(BK/8)*8;
+        ww[j]=weight_at(col+u,v);
+    }
+#endif
+    for(uint s=0;s<k;s+=BK){
+#ifdef PIPELINED
+        uint next=min(s+BK,k-BK);
+        for(uint j=0;j<AX;j++){
+            uint idx=t+j*THREADS,u=idx/(BK/8),v=idx%(BK/8)*8;
+            uint off=(min(row+u,m-1)*k+next+v)/4;
+            vec4 p=xp[j],q=xq[j];
+            xp[j]=x[off]; xq[j]=x[off+1];
+#ifdef RTE
+            a[(u*PITCH+v)/4]=f16vec4(p);
+            a[(u*PITCH+v)/4+1]=f16vec4(q);
+#else
+            a[(u*PITCH+v)/8]=uvec4(packHalf2x16(p.xy),packHalf2x16(p.zw),
+                                    packHalf2x16(q.xy),packHalf2x16(q.zw));
+#endif
+        }
+        for(uint j=0;j<BW;j++){
+            uint idx=t+j*THREADS,u=idx/(BK/8),v=idx%(BK/8)*8;
+            uvec4 value=ww[j];
+            ww[j]=weight_at(col+u,next+v);
+            vec4 lo=even_bf(value),hi=odd_bf(value);
+#ifdef RTE
+            b[(u*PITCH+v)/4]=f16vec4(lo.x,hi.x,lo.y,hi.y);
+            b[(u*PITCH+v)/4+1]=f16vec4(lo.z,hi.z,lo.w,hi.w);
+#else
+            uvec4 packed;
+            for(uint l=0;l<4;l++) packed[l]=packHalf2x16(vec2(lo[l],hi[l]));
+            b[(u*PITCH+v)/8]=packed;
+#endif
+        }
+#else
+#ifdef VECTOR
+        for(uint idx=t;idx<BM*BK/8;idx+=THREADS){
+            uint u=idx/(BK/8),v=idx%(BK/8)*8;
+            uint off=((row+u)*k+s+v)/4;
+            vec4 p=row+u<m?x[off]:vec4(0),q=row+u<m?x[off+1]:vec4(0);
+            a[(u*PITCH+v)/8]=uvec4(packHalf2x16(p.xy),packHalf2x16(p.zw),
+                                    packHalf2x16(q.xy),packHalf2x16(q.zw));
+        }
+#else
+        for(uint idx=t;idx<BM*BK/4;idx+=THREADS){
+            uint u=idx/(BK/4),v=idx%(BK/4)*4;
+            vec4 value=(row+u<m)?x[((row+u)*k+s+v)/4]:vec4(0);
+            for(uint j=0;j<4;j++) a[u*PITCH+v+j]=float16_t(value[j]);
+        }
+#endif
+        for(uint idx=t;idx<BN*BK/8;idx+=THREADS){
+            uint u=idx/(BK/8),v=idx%(BK/8)*8;
+            uvec4 value=weight_at(col+u,s+v);
+            vec4 lo=even_bf(value),hi=odd_bf(value);
+#ifdef VECTOR
+            uvec4 packed;
+            for(uint j=0;j<4;j++) packed[j]=packHalf2x16(vec2(lo[j],hi[j]));
+            b[(u*PITCH+v)/8]=packed;
+#else
+            for(uint j=0;j<4;j++){
+                b[u*PITCH+v+2*j]=float16_t(lo[j]);
+                b[u*PITCH+v+2*j+1]=float16_t(hi[j]);
+            }
+#endif
+        }
+#endif
+        barrier();
+        for(uint z=0;z<BK;z+=16){
+            MAT(float16_t,A) left[RM];
+            MAT(float16_t,B) right[RN];
+            for(uint i=0;i<RM;i++)
+                coopMatLoad(left[i],a,((r+i*16)*PITCH+z)/UNIT,PITCH/UNIT,gl_CooperativeMatrixLayoutRowMajor);
+            for(uint j=0;j<RN;j++)
+                coopMatLoad(right[j],b,((c+j*16)*PITCH+z)/UNIT,PITCH/UNIT,gl_CooperativeMatrixLayoutColumnMajor);
+            for(uint i=0;i<RM;i++) for(uint j=0;j<RN;j++)
+                acc[i][j]=coopMatMulAdd(left[i],right[j],acc[i][j]);
+        }
+        barrier();
+    }
+    // Decoder scratch has 256 rows, including the padded tail.
+    for(uint i=0;i<RM;i++) for(uint j=0;j<RN;j++)
+        coopMatStore(acc[i][j],y,(row+r+i*16)*n+col+c+j*16,n,gl_CooperativeMatrixLayoutRowMajor);
+}
+#else
+// SIMT: order of the k reduction and FP32 inputs match the reference.
+#define BM (RM*SM)
+#define BN (RN*SN)
+#define THREADS (SM*SN)
+layout(local_size_x=THREADS) in;
+shared float a[BK][BM+4],b[BK][BN+4];
+void main(){
+    uint t=gl_LocalInvocationIndex;
+    uint row=gl_WorkGroupID.x*BM,col=gl_WorkGroupID.y*BN;
+    uint r=t/SN,c=t%SN;
+    float acc[RM][RN];
+    for(uint i=0;i<RM;i++) for(uint j=0;j<RN;j++) acc[i][j]=0;
+    for(uint s=0;s<k;s+=BK){
+        for(uint idx=t;idx<BM*BK/4;idx+=THREADS){
+            uint u=idx/(BK/4),v=idx%(BK/4)*4;
+            vec4 value=(row+u<m)?x[((row+u)*k+s+v)/4]:vec4(0);
+            for(uint j=0;j<4;j++) a[v+j][u]=value[j];
+        }
+        for(uint idx=t;idx<BN*BK/8;idx+=THREADS){
+            uint u=idx/(BK/8),v=idx%(BK/8)*8;
+            uvec4 value=weight_at(col+u,s+v);
+            vec4 lo=even_bf(value),hi=odd_bf(value);
+            for(uint j=0;j<4;j++){
+                b[v+2*j][u]=lo[j];
+                b[v+2*j+1][u]=hi[j];
+            }
+        }
+        barrier();
+        for(uint z=0;z<BK;z++){
+            float left[RM],right[RN];
+            for(uint i=0;i<RM;i++) left[i]=a[z][r+i*SM];
+            for(uint j=0;j<RN;j++) right[j]=b[z][c+j*SN];
+            for(uint i=0;i<RM;i++) for(uint j=0;j<RN;j++) acc[i][j]+=left[i]*right[j];
+        }
+        barrier();
+    }
+    for(uint i=0;i<RM;i++) if(row+r+i*SM<m)
+        for(uint j=0;j<RN;j++) y[(row+r+i*SM)*n+col+c+j*SN]=acc[i][j];
+}
+#endif

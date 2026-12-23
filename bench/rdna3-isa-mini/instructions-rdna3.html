@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radeon 780M de mini — référence des instructions</title>
+<style>
+:root { color-scheme: dark; font: 17px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 860px; margin: auto; padding: 3rem 1.25rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: .4rem 0 1rem; }
+h2 { margin-top: 2rem; }
+small, dt { color: #b7c5d6; }
+strong, a { color: #90e9ce; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; }
+dl div, pre { background: #1c2531; padding: .85rem 1rem; border-radius: .55rem; }
+dd { margin: 0; font-size: 1.25rem; font-weight: 650; }
+pre { overflow: auto; font-size: .85rem; }
+summary { cursor: pointer; color: #90e9ce; }
+details { margin: 1rem 0; }
+.asm .comment { color: #a6b5c8; font-style: italic; }
+.asm .directive { color: #d6adff; }
+.asm .label { color: #f7d58a; font-weight: 650; }
+.asm .register { color: #8ed3ff; }
+.asm .number { color: #ffba97; }
+.asm .opcode { color: #90e9ce; }
+#isa-search { display: block; width: min(100%, 34rem); box-sizing: border-box; padding: .65rem; margin-top: .4rem; font: inherit; border: 1px solid #71839b; border-radius: .4rem; }
+#isa-list h3 { overflow-wrap: anywhere; color: #90e9ce; }
+#isa-list li { margin-bottom: 1.5rem; }
+table { border-collapse: collapse; }
+th, td { padding: .5rem; border-bottom: 1px solid #435872; text-align: left; }
+</style>
+<main>
+<nav><a href="mini-780m.html">Retour au rapport Radeon 780M</a></nav>
+<h1>Référence RDNA 3</h1>
+<section id="instructions">
+<h2>Instructions du kernel</h2>
+<p>Les fiches suivent l’ordre du listing. Les SGPR (<code>s</code>) sont communs à la wave, les VGPR (<code>v</code>) contiennent une valeur par lane. Les opérations vectorielles s’appliquent aux lanes actives. Les directives en point définissent le code et son descripteur HSA.</p>
+<h3>État partagé par les exemples en C</h3><p>Les tableaux représentent l’état de la wave. Les fonctions <code>issue_global_store32</code>, <code>wait_*</code> et <code>end_wave</code> représentent des opérations du GPU. Les boucles expriment l’effet sur chaque lane active.</p><pre aria-label="Modèle en C"><code>#include &lt;stdbool.h&gt;
+#include &lt;stdint.h&gt;
+
+uint32_t s[106];  // SGPR : un mot de 32 bits par registre, commun à la wave.
+uint32_t v0[32];  // VGPR v0 : un mot par lane, ici le bas de l’adresse.
+uint32_t v1[32];  // VGPR v1 : un mot par lane, ici le haut de l’adresse.
+uint32_t v2[32];  // VGPR v2 : un mot par lane, ici la donnée à écrire.
+uint32_t exec = 1; // EXEC en wave32 : le bit i active la lane i.
+
+bool lane_active(uint32_t mask, unsigned lane)
+{
+    return ((mask &gt;&gt; lane) &amp; 1u) != 0;
+}
+
+uint64_t join_words(uint32_t low, uint32_t high)
+{
+    return ((uint64_t)high &lt;&lt; 32) | low;
+}</code></pre>
+<h3>Registres de 32 bits et paires de 64 bits</h3>
+<p>Chaque SGPR <code>s0</code>, <code>s1</code>, <code>s2</code> ou <code>s3</code> fait <strong>32 bits</strong>. La notation <code>s[0:1]</code> désigne deux registres consécutifs qui portent ensemble une valeur de <strong>64 bits</strong>. <code>s0</code> contient le mot bas et <code>s1</code> le mot haut. Pour <code>s[2:3]</code>, les mots bas et haut sont respectivement <code>s2</code> et <code>s3</code>.</p>
+<p><code>s_load_b64</code> prend l’adresse 64 bits dans <code>s[0:1]</code>, lit huit octets et dépose les deux mots dans <code>s[2:3]</code>. <code>lgkmcnt(0)</code> attend la fin de la lecture. Ensuite, chaque <code>v_mov_b32</code> copie un mot de 32 bits et <code>EXEC</code> sélectionne les lanes qui reçoivent la copie.</p>
+<h3 id="exec">Programmer le masque EXEC</h3>
+<p><code>lane_active</code> lit le bit de la lane dans le modèle C. Sur RDNA 3, le masque est dans le registre spécial <code>EXEC</code>. En wave32, on manipule ses 32 bits utiles via <code>EXEC_LO</code>. Les cinq fiches qui suivent le kernel montrent comment lire, écrire, filtrer et restaurer ce masque. Pour la wave64, les formes scalaires sur 64 bits comme <code>s_mov_b64</code> et <code>s_and_saveexec_b64</code> utilisent le masque entier. <a href="mini-780m-002.html">Voir le programme de démonstration</a></p>
+<label for="isa-search">Rechercher dans les instructions</label>
+<input id="isa-search" type="search" placeholder="Ex. vscnt, s[2:3], écriture" aria-controls="isa-list">
+<p id="isa-count" role="status">70 instructions</p>
+<ol id="isa-list">
+<li id="isa-1"><article>
+<h3><code>s_load_b64 s[2:3], s[0:1], 0x0</code></h3>
+<p>Lance une lecture scalaire asynchrone de huit octets. Ici, elle récupère le pointeur de sortie dans les arguments HSA.</p>
+<p><strong>Opérandes.</strong> s[2:3] reçoit les deux mots de 32 bits. s[0:1] contient l’adresse des arguments. 0x0 est le déplacement en octets.</p>
+<pre aria-label="Modèle en C"><code>#include &lt;stdint.h&gt;
+
+// Registres scalaires : un mot de 32 bits par SGPR, commun à la wave.
+// À l’entrée, s[0] et s[1] contiennent le pointeur fourni par HSA.
+uint32_t s[106];
+
+// s_load_b64 s[2:3], s[0:1], 0x0
+uint64_t addr_lo = (uint64_t)s[0];
+uint64_t addr_hi = (uint64_t)s[1];
+uint64_t off_bytes = 0;
+uint64_t addr_bits = ((addr_hi &lt;&lt; 32) | addr_lo) + off_bytes;
+const uint32_t *addr = (const uint32_t *)(uintptr_t)addr_bits;
+
+// État des registres une fois la lecture terminée.
+s[2] = addr[0];
+s[3] = addr[1];</code></pre>
+<p>Le déplacement s’ajoute à l’adresse en octets avant la conversion en pointeur. Dans le modèle C, <code>addr[1]</code> désigne le mot situé quatre octets après <code>addr[0]</code>. Les affectations décrivent le résultat final. Sur le GPU, la lecture est lancée de façon asynchrone et <a href="#isa-2"><code>s_waitcnt lgkmcnt(0)</code></a> attend que les deux mots soient disponibles.</p>
+<p>Dans le kernel vectoriel, la forme <code>s_load_b64 s[8:9], s[0:1], 16</code> lit le pointeur de sortie à 16 octets de la base.</p>
+</article></li>
+<li id="isa-2"><article>
+<h3><code>s_waitcnt lgkmcnt(0)</code></h3>
+<p>Attend que la lecture scalaire soit terminée avant que les instructions suivantes utilisent s2 et s3.</p>
+<p><strong>Opérandes.</strong> lgkmcnt sélectionne le compteur qui suit notamment les opérations mémoire scalaires. 0 fixe le nombre maximal d’opérations encore en vol.</p>
+<pre aria-label="Modèle en C"><code>wait_lgkmcnt_at_most(0); // Les deux mots de la lecture sont disponibles.</code></pre>
+<p><strong>LGKM</strong> signifie <em>Local Data Share, Global Data Share, Konstant, Message</em>. <strong>CNT</strong> abrège <em>count</em>. Ce compteur fournit au matériel une condition d’attente pour la wave actuelle. L’ordonnanceur peut faire avancer une autre wave prête pendant cette attente.</p>
+<p><a href="architecture-780m.html#lgkm">LDS, GDS, Konstant, Message et fonctionnement de LGKMCNT</a></p>
+<h4>Tous les opérandes de s_waitcnt sur gfx1103</h4>
+<table>
+<thead><tr><th>Syntaxe</th><th>Seuil encodable</th><th>Bits</th><th>Opérations suivies</th></tr></thead>
+<tbody>
+<tr><td><code>vmcnt(n)</code></td><td>0 à 63</td><td>15 à 10</td><td>Lectures mémoire vectorielles, échantillonnages et atomiques vectorielles avec retour.</td></tr>
+<tr><td><code>lgkmcnt(n)</code></td><td>0 à 63</td><td>9 à 4</td><td>Opérations LDS/GDS, lectures scalaires et messages suivis par LGKM.</td></tr>
+<tr><td><code>expcnt(n)</code></td><td>0 à 7</td><td>2 à 0</td><td>Exports et certaines opérations GDS et de chargement de paramètres.</td></tr>
+</tbody>
+</table>
+<p>On peut combiner les champs, par exemple <code>s_waitcnt vmcnt(0) lgkmcnt(0) expcnt(0)</code>. La wave reprend quand tous les compteurs sélectionnés sont inférieurs ou égaux à leur seuil. Un champ omis prend sa valeur maximale, ce qui le laisse sans contrainte. Le bit 3 vaut zéro.</p>
+<p>L’autre forme accepte un immédiat brut de 16 bits, par exemple <code>s_waitcnt 0xFC07</code> pour <code>s_waitcnt lgkmcnt(0)</code>. <code>vscnt</code> a sa propre instruction sur RDNA 3, <a href="#isa-8"><code>s_waitcnt_vscnt null, n</code></a>. <a href="https://docs.amd.com/api/khub/documents/UkT_UPQL21KfKAMUBFnZTw/content#page=52">Manuel AMD RDNA 3, §5.6</a></p>
+</article></li>
+<li id="isa-3"><article>
+<h3><code>v_mov_b32 v0, s2</code></h3>
+<p>Diffuse la moitié basse de l’adresse de sortie vers les lanes actives.</p>
+<p><strong>Opérandes.</strong> v0 est le registre vectoriel de destination. s2 est la source scalaire commune à la wave.</p>
+<pre aria-label="Modèle en C"><code>for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (lane_active(exec, lane))
+        v0[lane] = s[2];
+}</code></pre>
+</article></li>
+<li id="isa-4"><article>
+<h3><code>v_mov_b32 v1, s3</code></h3>
+<p>Diffuse la moitié haute. Les deux registres vectoriels forment maintenant l’adresse complète dans chaque lane active.</p>
+<p><strong>Opérandes.</strong> v1 est le registre vectoriel de destination. s3 contient les bits 63 à 32 de l’adresse.</p>
+<pre aria-label="Modèle en C"><code>for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (lane_active(exec, lane))
+        v1[lane] = s[3];
+}</code></pre>
+</article></li>
+<li id="isa-5"><article>
+<h3><code>v_mov_b32 v2, 0x1234abcd</code></h3>
+<p>Mini 002 emploie la même instruction avec les littéraux <code>v_mov_b32 v2, 0x11111111</code> et <code>v_mov_b32 v2, 0x22222222</code>.</p>
+<p>Place le marqueur à écrire dans chaque lane active.</p>
+<p><strong>Opérandes.</strong> v2 est le registre vectoriel de destination. 0x1234abcd est une constante littérale de 32 bits.</p>
+<pre aria-label="Modèle en C"><code>for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (lane_active(exec, lane))
+        v2[lane] = UINT32_C(0x1234abcd);
+}</code></pre>
+</article></li>
+<li id="isa-6"><article>
+<h3><code>global_store_b32 v[0:1], v2, off</code></h3>
+<p>Lance une écriture globale asynchrone de quatre octets par lane active. Ce test n’active qu’une lane.</p>
+<p><strong>Opérandes.</strong> v[0:1] contient l’adresse 64 bits. v2 contient la donnée. off indique l’absence de base scalaire. Le déplacement immédiat omis vaut zéro.</p>
+<pre aria-label="Modèle en C"><code>for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (lane_active(exec, lane)) {
+        uint64_t address = join_words(v0[lane], v1[lane]);
+        issue_global_store32(address, v2[lane]); // off : aucune base scalaire.
+    }
+}</code></pre>
+<p>Avec <code>global_store_b32 v1, v4, s[8:9]</code>, l’adresse globale est la base scalaire 64 bits <code>s[8:9]</code> plus le déplacement de 32 bits <code>v1</code> de la lane. La valeur vient de <code>v4</code>.</p>
+</article></li>
+<li id="isa-7"><article>
+<h3><code>s_waitcnt vmcnt(0)</code></h3>
+<p>Attend les opérations suivies par VMCNT, notamment les lectures vectorielles. Dans ce kernel, aucune opération précédente n’alimente ce compteur. L’écriture globale est suivie par VSCNT.</p>
+<p><strong>Opérandes.</strong> vmcnt sélectionne le compteur mémoire vectoriel des lectures et des atomiques avec retour. 0 exige qu’il soit vide.</p>
+<pre aria-label="Modèle en C"><code>wait_vmcnt_at_most(0); // Aucune lecture vectorielle en vol dans ce test.</code></pre>
+<p>Dans le kernel vectoriel, cette attente rend disponibles les résultats des deux lectures globales avant l’addition.</p>
+</article></li>
+<li id="isa-8"><article>
+<h3><code>s_waitcnt_vscnt null, 0</code></h3>
+<p>Attend la fin de l’écriture globale avant de terminer la wave. La visibilité côté CPU s’appuie aussi sur la clôture système demandée dans le paquet HSA et l’attente du signal par l’hôte.</p>
+<p><strong>Opérandes.</strong> null est l’opérande de registre pour cette forme sans destination utile. 0 exige qu’aucune écriture suivie par VSCNT ne reste en vol.</p>
+<pre aria-label="Modèle en C"><code>wait_vscnt_at_most(0); // Attend la fin des écritures vectorielles.</code></pre>
+</article></li>
+<li id="isa-9"><article>
+<h3><code>s_endpgm</code></h3>
+<p>Termine l’exécution de la wave. Ici, cette wave est la seule du lancement.</p>
+<p><strong>Opérandes.</strong> Aucun opérande explicite dans cette forme.</p>
+<pre aria-label="Modèle en C"><code>end_wave(); // Termine toutes les lanes de cette wave.</code></pre>
+</article></li>
+<li id="isa-10"><article><h3><code>s_mov_b32 s4, exec_lo</code></h3><p>Lit les 32 bits du masque wave32 et les sauvegarde dans s4. Le bit i représente la lane i.</p><pre aria-label="Modèle en C"><code>s[4] = exec;</code></pre></article></li>
+<li id="isa-11"><article><h3><code>s_mov_b32 exec_lo, s4</code></h3><p>Remplace le masque wave32 par la valeur de s4. Cette forme sert notamment à restaurer le masque sauvegardé.</p><pre aria-label="Modèle en C"><code>exec = s[4];</code></pre></article></li>
+<li id="isa-12"><article><h3><code>s_and_b32 exec_lo, exec_lo, 0x5</code></h3><p>Garde les lanes 0 et 2 parmi celles déjà actives. Les opérations vectorielles suivantes suivent le nouveau masque.</p><pre aria-label="Modèle en C"><code>exec &amp;= UINT32_C(0x5);</code></pre></article></li>
+<li id="isa-13"><article><h3><code>s_and_saveexec_b32 s4, 0x5</code></h3><p>Sauvegarde le masque courant dans s4 et applique le ET à EXEC_LO dans la même instruction.</p><pre aria-label="Modèle en C"><code>s[4] = exec;
+exec &amp;= UINT32_C(0x5);</code></pre></article></li>
+<li id="isa-14"><article><h3><code>v_cmpx_lt_u32 v3, 2</code></h3><p>Écrit dans EXEC le résultat de la comparaison non signée pour les lanes déjà actives. Les lanes qui ne satisfont pas la comparaison deviennent inactives.</p><pre aria-label="Modèle en C"><code>uint32_t previous = exec;
+exec = 0;
+for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (lane_active(previous, lane) &amp;&amp; v3[lane] &lt; 2)
+        exec |= UINT32_C(1) &lt;&lt; lane;
+}</code></pre></article></li>
+<li id="isa-mbcnt"><article>
+<h3><code>v_mbcnt_lo_u32_b32 v3, -1, 0</code></h3>
+<p>Pour chaque lane active, compte les bits à 1 du masque source strictement avant le numéro de cette lane, puis ajoute une valeur initiale. En wave32, <code>lo</code> couvre les 32 lanes. Le masque source fournit les bits à compter. <code>EXEC</code> décide quelles lanes écrivent leur résultat.</p>
+<p><strong>Opérandes.</strong> <code>v3</code> reçoit le résultat par lane. <code>-1</code> représente le masque source <code>0xffffffff</code>. <code>0</code> est la valeur initiale ajoutée au compte.</p>
+<pre aria-label="Modèle en C"><code>// Équivalent de v_mbcnt_lo_u32_b32 v3, -1, 0 en wave32.
+uint32_t v3[32];                  // VGPR v3 : un mot par lane.
+uint32_t source_mask = UINT32_MAX; // -1 : les 32 bits sont à 1.
+uint32_t initial_count = 0;
+
+for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (!lane_active(exec, lane))
+        continue;
+
+    uint32_t count = initial_count;
+    for (unsigned bit = 0; bit &lt; lane; ++bit)
+        count += (source_mask &gt;&gt; bit) &amp; 1u;
+
+    v3[lane] = count;
+}</code></pre>
+<p>Avec <code>-1</code>, la lane 0 compte zéro bit, la lane 1 en compte un, et ainsi de suite. Dans le test 002, les quatre lanes actives obtiennent les indices 0 à 3. L’instruction suivante les multiplie par quatre pour former les déplacements en octets vers les quatre mots de sortie.</p>
+</article></li>
+<li id="isa-lshlrev"><article>
+<h3><code>v_lshlrev_b32 v3, 2, v3</code></h3>
+<p>Décale à gauche un mot de 32 bits pour chaque lane active. Les bits de poids faible libérés deviennent zéro et les bits qui dépassent 32 bits sont perdus. Le suffixe <code>REV</code> indique l’ordre des sources dans la syntaxe assembleur. Le nombre de bits à décaler vient avant la valeur à décaler.</p>
+<p><strong>Opérandes.</strong> Le premier <code>v3</code> est la destination. <code>2</code> est le nombre de bits à décaler. Le dernier <code>v3</code> fournit le mot à décaler pour chaque lane. Seuls les cinq bits de poids faible du nombre de décalage sont utilisés.</p>
+<pre aria-label="Modèle en C"><code>// VGPR v3 : un indice de 32 bits par lane avant l’instruction.
+// EXEC en wave32 : un bit par lane.
+uint32_t shift = 2;
+
+for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (lane_active(exec, lane))
+        v3[lane] = v3[lane] &lt;&lt; (shift &amp; 31u);
+}</code></pre>
+<p>Dans Mini 002, <code>v_mbcnt_lo_u32_b32</code> fournit les indices <code>0, 1, 2, 3</code>. Le décalage de deux bits les multiplie par quatre et donne <code>0, 4, 8, 12</code>, les déplacements en octets des quatre mots de sortie.</p>
+</article></li>
+<li id="isa-add-co"><article><h3><code>v_add_co_u32 v0, vcc_lo, v0, v3</code></h3><p>Additionne le mot bas de l’adresse et le déplacement. Le premier opérande reçoit les 32 bits de poids faible de la somme. Le deuxième reçoit la retenue sortante, un bit par lane. Les deux derniers sont les valeurs à additionner.</p><pre aria-label="Modèle en C"><code>// vcc_lo : masque de retenue, un bit par lane en wave32.
+uint32_t carry_out = 0;
+for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (!lane_active(exec, lane))
+        continue;
+
+    uint64_t sum = (uint64_t)v0[lane] + v3[lane];
+    v0[lane] = (uint32_t)sum;
+    carry_out |= (uint32_t)(sum &gt;&gt; 32) &lt;&lt; lane;
+}
+vcc_lo = carry_out;</code></pre></article></li>
+<li id="isa-add-co-ci"><article><h3><code>v_add_co_ci_u32 v1, vcc_lo, v1, 0, vcc_lo</code></h3><p>Additionne le mot haut, zéro et la retenue entrante. Le premier opérande reçoit les 32 bits de poids faible de la somme. Le deuxième reçoit la nouvelle retenue. Les deux opérandes suivants fournissent les termes de l’addition et le dernier fournit la retenue entrante, lue avant la mise à jour de VCC_LO.</p><pre aria-label="Modèle en C"><code>uint32_t vcc_in = vcc_lo; // Sauvegarde des retenues calculées par l’instruction précédente.
+uint32_t carry_out = 0;
+for (unsigned lane = 0; lane &lt; 32; ++lane) {
+    if (!lane_active(exec, lane))
+        continue;
+
+    uint32_t carry_in = (vcc_in &gt;&gt; lane) &amp; 1u;
+    uint64_t sum = (uint64_t)v1[lane] + 0u + carry_in;
+    v1[lane] = (uint32_t)sum;
+    carry_out |= (uint32_t)(sum &gt;&gt; 32) &lt;&lt; lane;
+}
+vcc_lo = carry_out;</code></pre></article></li>
+<li id="isa-s_load_b128"><article><h3><code>s_load_b128 s[4:7], s[0:1], 0</code></h3><p>Lit 16 octets à base + 0 vers quatre SGPR de 32 bits. Ils contiennent les pointeurs a et b. Les résultats sont disponibles après LGKM.</p><pre aria-label="Modèle en C"><code>const uint32_t *args = (const uint32_t *)(uintptr_t)join_words(s[0], s[1]);
+for (unsigned j = 0; j &lt; 4; ++j)
+    s[4 + j] = args[j];</code></pre></article></li>
+<li id="isa-s_load_b32"><article><h3><code>s_load_b32 s10, s[0:1], 24</code></h3><p>Lit un mot de 32 bits à base + 24 et le place dans s10. Le résultat est disponible après LGKM.</p><pre aria-label="Modèle en C"><code>const uint32_t *args = (const uint32_t *)(uintptr_t)join_words(s[0], s[1]);
+s[10] = args[6];</code></pre></article></li>
+<li id="isa-s_lshl_b32"><article><h3><code>s_lshl_b32 s3, s2, 8</code></h3><p>Décale le mot scalaire s2 de huit bits à gauche et écrit le résultat dans s3. Le nombre de décalage utilise les cinq bits bas de la source.</p><pre aria-label="Modèle en C"><code>s[3] = s[2] &lt;&lt; 8;</code></pre></article></li>
+<li id="isa-v_add_u32"><article><h3><code>v_add_u32 v0, s3, v0</code></h3><p>Additionne deux mots modulo 2³² par lane active. Cette première occurrence combine base du groupe et indice local. La forme v_add_u32 v4, v2, v3 additionne les valeurs des vecteurs.</p><pre aria-label="Modèle en C"><code>for (unsigned lane = 0; lane &lt; 32; ++lane)
+    if (lane_active(exec, lane))
+        v0[lane] = s[3] + v0[lane];</code></pre></article></li>
+<li id="isa-v_cmpx_gt_u32"><article><h3><code>v_cmpx_gt_u32 s10, v0</code></h3><p>Compare les deux sources sans signe et écrit dans EXEC les lanes déjà actives pour lesquelles n est supérieur à i.</p><pre aria-label="Modèle en C"><code>uint32_t keep = 0;
+for (unsigned lane = 0; lane &lt; 32; ++lane)
+    if (lane_active(exec, lane) &amp;&amp; s[10] &gt; v0[lane])
+        keep |= UINT32_C(1) &lt;&lt; lane;
+exec = keep;</code></pre></article></li>
+<li id="isa-global_load_b32"><article><h3><code>global_load_b32 v2, v1, s[4:5]</code></h3><p>Lance une lecture de quatre octets vers v2 par lane active. L’adresse combine la base 64 bits s[4:5] et le déplacement en octets v1. Le second chargement utilise v3 et s[6:7].</p><pre aria-label="Modèle en C"><code>// État après s_waitcnt vmcnt(0).
+for (unsigned lane = 0; lane &lt; 32; ++lane)
+    if (lane_active(exec, lane)) {
+        uint64_t address = join_words(s[4], s[5]) + v1[lane];
+        v2[lane] = *(const uint32_t *)(uintptr_t)address;
+    }</code></pre></article></li>
+<li id="isa-v_and_b32"><article><h3><code>v_and_b32 v22, 31, v0</code></h3><p>Pour chaque lane active, calcule le ET de la valeur locale et du masque 31. v22 contient l’indice dans la wave32.</p><pre aria-label="Modèle en C"><code>v22[lane] = 31u &amp; v0[lane];</code></pre></article></li>
+<li id="isa-v_xor_b32"><article><h3><code>v_xor_b32 v3, 16, v22</code></h3><p>Calcule un XOR bit par bit par lane. Le masque 16 inverse le bit 4, ce qui sélectionne le partenaire dans l’autre moitié de la wave.</p><pre aria-label="Modèle en C"><code>v3[lane] = 16u ^ v22[lane];</code></pre></article></li>
+<li id="isa-v_lshrrev_b32"><article><h3><code>v_lshrrev_b32 v23, 5, v0</code></h3><p>Décale le mot v0 vers la droite en insérant des zéros. Le décalage 5 est le premier opérande source. Ici le quotient entier par 32 donne l’indice de la wave dans le groupe.</p><pre aria-label="Modèle en C"><code>v23[lane] = v0[lane] &gt;&gt; 5;</code></pre></article></li>
+<li id="isa-v_cmp_eq_u32_e32"><article><h3><code>v_cmp_eq_u32_e32 vcc_lo, 0, v22</code></h3><p>Compare zéro à v22 pour chaque lane active. VCC_LO reçoit un bit à 1 pour chaque lane active égale à zéro, et zéro ailleurs. Le suffixe e32 sélectionne l’encodage sur 32 bits.</p><pre aria-label="Modèle en C"><code>uint32_t mask = 0;
+for (unsigned lane = 0; lane &lt; 32; ++lane)
+    if (lane_active(exec, lane) &amp;&amp; v22[lane] == 0)
+        mask |= UINT32_C(1) &lt;&lt; lane;
+vcc_lo = mask;</code></pre></article></li>
+<li id="isa-ds_bpermute_b32"><article><h3><code>ds_bpermute_b32 v4, v3, v2</code></h3><p>Échange des valeurs dans une wave32 par le chemin DS. v3 donne un sélecteur en octets, v2 fournit les mots source, et v4 reçoit le mot choisi. Dans le softmax, toutes les lanes de la wave participent et v3 vaut quatre fois la lane partenaire. Aucune allocation LDS n’est requise pour cet échange. La valeur devient utilisable après l’attente LGKM.</p><pre aria-label="Modèle en C"><code>// Dans ce kernel, v3 vaut quatre fois un indice valide de lane.
+v4[lane] = v2[v3[lane] / 4u];</code></pre></article></li>
+<li id="isa-ds_write_b32"><article><h3><code>ds_write_b32 v23, v2 offset:32</code></h3><p>Écrit dans la LDS du groupe. v23 donne le déplacement spécifique à la lane, 32 est un déplacement immédiat en octets et v2 porte la valeur. Dans le softmax, seule la lane 0 de chaque wave exécute cet accès.</p><pre aria-label="Modèle en C"><code>// lds représente l’allocation locale du groupe, en mots de 32 bits.
+lds[(v23[lane] + 32u) / 4u] = v2[lane];</code></pre></article></li>
+<li id="isa-ds_read_b32"><article><h3><code>ds_read_b32 v2, v23 offset:32</code></h3><p>Lit un mot de la LDS du groupe vers v2. L’adresse combine v23 et le déplacement immédiat en octets. L’exemple décrit le résultat après l’attente LGKM.</p><pre aria-label="Modèle en C"><code>v2[lane] = lds[(v23[lane] + 32u) / 4u];</code></pre></article></li>
+<li id="isa-s_barrier"><article><h3><code>s_barrier</code></h3><p>Rendez-vous pour les waves du groupe. Ici, chaque wave attend d’abord ses écritures LDS avec LGKMCNT, puis le groupe attend que toutes arrivent avant de lire les résultats partiels. Aucun opérande explicite.</p><pre aria-label="Modèle en C"><code>barrier_workgroup();</code></pre></article></li>
+<li id="isa-v_max_f32"><article><h3><code>v_max_f32 v2, v2, v4</code></h3><p>Choisit le maximum FP32 des deux sources par lane active et l’écrit dans v2. Dans le softmax, les valeurs d’entrée sont finies.</p><pre aria-label="Modèle en C"><code>v2[lane] = fmaxf(v2[lane], v4[lane]);</code></pre></article></li>
+<li id="isa-v_add_f32"><article><h3><code>v_add_f32 v2, v2, v4</code></h3><p>Additionne les deux sources en FP32 par lane active et écrit dans v2. Sert à réduire la somme des exponentielles.</p><pre aria-label="Modèle en C"><code>v2[lane] = v2[lane] + v4[lane];</code></pre></article></li>
+<li id="isa-v_sub_f32"><article><h3><code>v_sub_f32 v5, v5, v2</code></h3><p>Soustrait le deuxième terme source du premier et écrit le résultat FP32 dans v5. Ici, soustrait le maximum de la ligne.</p><pre aria-label="Modèle en C"><code>v5[lane] = v5[lane] - v2[lane];</code></pre></article></li>
+<li id="isa-v_mul_f32"><article><h3><code>v_mul_f32 v5, 0x3fb8aa3b, v5</code></h3><p>Multiplie deux valeurs FP32 par lane. Le littéral est la représentation binaire de log₂(e) en FP32. La dernière multiplication utilise l’inverse de la somme pour normaliser.</p><pre aria-label="Modèle en C"><code>v5[lane] = 1.4426950408889634f * v5[lane];</code></pre></article></li>
+<li id="isa-v_exp_f32"><article><h3><code>v_exp_f32 v5, v5</code></h3><p>Calcule une approximation FP32 de deux à la puissance de la valeur source par lane. Le kernel multiplie le terme par log₂(e) avant cette instruction pour approximer exp(x − max).</p><pre aria-label="Modèle en C"><code>v5[lane] = exp2f(v5[lane]); // Modèle de la fonction, précision matérielle distincte.</code></pre></article></li>
+<li id="isa-v_rcp_f32"><article><h3><code>v_rcp_f32 v2, v2</code></h3><p>Calcule une approximation FP32 de l’inverse de la source par lane. Ici, la somme est positive.</p><pre aria-label="Modèle en C"><code>v2[lane] = 1.0f / v2[lane]; // Modèle de la fonction, précision matérielle distincte.</code></pre></article></li>
+<li id="isa-dpp-max"><article><h3><code>v_max_f32_dpp v2, v2, v2 quad_perm:[1,0,3,2]</code></h3><p>Effectue une permutation de la première source dans chaque quad de quatre lanes puis prend le maximum avec la seconde source, dans la même instruction VALU. La permutation [1,0,3,2] échange les voisins par paire. Les autres étapes du softmax utilisent la permutation [2,3,0,1] et les miroirs de demi-rangée et de rangée.</p><pre aria-label="Modèle en C"><code>// v2_old représente un instantané des 32 lanes avant l’instruction.
+v2[lane] = fmaxf(v2_old[lane ^ 1u], v2_old[lane]);</code></pre></article></li>
+<li id="isa-dpp-add"><article><h3><code>v_add_f32_dpp v2, v2, v2 quad_perm:[1,0,3,2]</code></h3><p>Même permutation intraquad, appliquée à la première source avant l’addition FP32. row_mask et bank_mask sélectionnent les destinations. La variante du softmax garde les masques à 0xf.</p><pre aria-label="Modèle en C"><code>v2[lane] = v2_old[lane ^ 1u] + v2_old[lane];</code></pre></article></li>
+<li id="isa-permlanex16"><article><h3><code>v_permlanex16_b32 v4, v2, 0, 0</code></h3><p>Permute des mots de 32 bits entre les deux rangées voisines de 16 lanes. Les deux opérandes nuls sélectionnent la première position de la rangée opposée. Dans ce kernel, le résultat de la réduction de chaque rangée a déjà été diffusé à ses 16 lanes.</p><pre aria-label="Modèle en C"><code>// Pour les deux sélecteurs à zéro et toutes les lanes actives.
+unsigned source_lane = lane &lt; 16 ? 16 : 0;
+v4[lane] = v2[source_lane];</code></pre></article></li>
+<li id="isa-global_load_u16"><article><h3><code>global_load_u16 v4, v1, s[4:5] offset:0</code></h3><p>Lit deux octets par lane active et étend la valeur avec des zéros vers le VGPR. La base est en SGPR, le déplacement de lane en VGPR, et offset ajoute un déplacement en octets. Le résultat devient utilisable après VMCNT.</p><pre aria-label="Modèle en C"><code>// Après l’attente VMCNT, pour une lane active.
+uint64_t address = join_words(s[4], s[5]) + v1[lane];
+v4[lane] = *(const uint16_t *)(uintptr_t)address;</code></pre></article></li>
+<li id="isa-v_cndmask_b32_e64"><article><h3><code>v_cndmask_b32_e64 v4, v4, 0, vcc_lo</code></h3><p>Choisit pour chaque lane active la première source si son bit de masque vaut zéro, ou la deuxième s’il vaut un. Le premier opérande reçoit le mot choisi.</p><pre aria-label="Modèle en C"><code>dst[lane] = ((vcc_lo &gt;&gt; lane) &amp; 1u) ? src1[lane] : src0[lane];</code></pre></article></li>
+<li id="isa-v_cmp_le_u32_e32"><article><h3><code>v_cmp_le_u32_e32 vcc_lo, 0x8000, v4</code></h3><p>Teste source 0 ≤ source 1 en entier non signé. VCC_LO contient le masque des lanes actives qui satisfont le test.</p></article></li>
+<li id="isa-v_sub_u32"><article><h3><code>v_sub_u32 v12, 255, v0</code></h3><p>Soustrait la deuxième source de la première modulo 2³² et écrit le résultat par lane active.</p></article></li>
+<li id="isa-v_or_b32"><article><h3><code>v_or_b32 v4, v4, v12</code></h3><p>Calcule le OU bit à bit des deux sources. Le routeur assemble ainsi la partie score et la partie identifiant de la clé.</p></article></li>
+<li id="isa-v_max3_u32"><article><h3><code>v_max3_u32 v14, v4, v5, v6</code></h3><p>Écrit le maximum non signé des trois sources pour chaque lane active.</p></article></li>
+<li id="isa-v_max_u32"><article><h3><code>v_max_u32 v14, v14, v11</code></h3><p>Écrit le maximum non signé des deux sources pour chaque lane active.</p></article></li>
+<li id="isa-v_max_u32_dpp"><article><h3><code>v_max_u32_dpp v14, v14, v14 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf</code></h3><p>Permute la première source entre lanes selon le mode DPP, puis prend le maximum non signé avec la deuxième source dans la même instruction.</p></article></li>
+<li id="isa-s_delay_alu"><article><h3><code>s_delay_alu instid0(VALU_DEP_1)</code></h3><p>Décrit au matériel une dépendance ALU. VALU_DEP_1 indique le résultat du producteur VALU précédent dans le suivi des dépendances. Dans le routeur, l’indication est placée entre opérations de la réduction DPP.</p></article></li>
+<li id="isa-s_add_u32"><article><h3><code>s_add_u32 s8, s8, 1</code></h3><p>Additionne deux mots scalaires modulo 2³² et produit un bit de retenue dans SCC. Ici, incrémente le compteur de sélection.</p></article></li>
+<li id="isa-s_cmp_lt_u32"><article><h3><code>s_cmp_lt_u32 s8, 8</code></h3><p>Compare les deux sources scalaires sans signe et écrit dans SCC si la première est strictement inférieure à la seconde.</p></article></li>
+<li id="isa-s_cbranch_scc1"><article><h3><code>s_cbranch_scc1 .Lselect</code></h3><p>Branche vers le label si SCC vaut un. Le compteur scalaire permet de répéter huit fois la sélection.</p></article></li>
+<li id="isa-v_cvt_f32_f16"><article><h3><code>v_cvt_f32_f16 v22, v22</code></h3><p>Convertit les 16 bits bas de la source FP16 en valeur FP32 par lane active.</p></article></li>
+<li id="isa-v_readlane_b32"><article><h3><code>v_readlane_b32 s9, v22, 0</code></h3><p>Lit dans un SGPR le mot du VGPR de la lane indiquée. Cela permet de rendre un identifiant sélectionné disponible dans le chemin scalaire.</p><pre aria-label="Modèle en C"><code>s[9] = v22[0]; // Dans la lecture du premier expert choisi.</code></pre></article></li>
+<li id="isa-v_cmp_gt_u32_e32"><article><h3><code>v_cmp_gt_u32_e32 vcc_lo, 8, v0</code></h3><p>Teste source 0 &gt; source 1 en entier non signé. Le routeur utilise ce masque pour ne garder que les rangs de 0 à 7 dans la somme.</p></article></li>
+<li id="isa-v_cvt_f16_f32"><article><h3><code>v_cvt_f16_f32 v22, v22</code></h3><p>Arrondit le flottant FP32 au format FP16 selon le mode d’arrondi du kernel. Le routeur réétend ensuite le poids en FP32 pour respecter le format de sortie Herbert.</p></article></li>
+<li id="isa-v_cmp_lt_u32_e32"><article><h3><code>v_cmp_lt_u32_e32 vcc_lo, s9, v21</code></h3><p>Teste source 0 &lt; source 1 en entier non signé. Le routeur compte ainsi les experts sélectionnés dont l’identifiant est plus petit.</p></article></li>
+<li id="isa-v_cmpx_gt_u32_e32"><article><h3><code>v_cmpx_gt_u32_e32 8, v0</code></h3><p>Remplace les bits utiles d’EXEC par le résultat de la comparaison non signée, limité aux lanes déjà actives. Ici, seules les huit premières lanes écrivent.</p></article></li>
+<li id="isa-v_readfirstlane_b32"><article><h3><code>v_readfirstlane_b32 s9, v14</code></h3><p>Copie dans le SGPR de destination le mot du VGPR de la première lane active.</p><pre aria-label="Modèle en C"><code>for (unsigned lane = 0; lane &lt; 32; ++lane)
+    if (lane_active(exec, lane)) { s[9] = v14[lane]; break; }</code></pre></article></li>
+<li id="isa-s_not_b32"><article><h3><code>s_not_b32 s9, s9</code></h3><p>Inverse les 32 bits de la source scalaire. Le routeur retrouve ainsi l’identifiant à partir de sa forme inversée dans les bits bas de la clé.</p></article></li>
+<li id="isa-s_bfe_u32"><article><h3><code>s_bfe_u32 m0, s9, 0x30005</code></h3><p>Extrait un champ non signé. Dans 0x30005, les bits bas indiquent un départ au bit 5, et le champ haut une largeur de 3. M0 reçoit donc le numéro de tranche entre zéro et sept.</p><pre aria-label="Modèle en C"><code>m0 = (s[9] &gt;&gt; 5) &amp; 7u;</code></pre></article></li>
+<li id="isa-v_movreld_b32"><article><h3><code>v_movreld_b32 v4, 0</code></h3><p>Écrit la source dans le VGPR dont le numéro est celui de la destination de base augmenté de M0. Avec la base v4 et M0 de 0 à 7, le registre écrit est v4 à v11. EXEC limite l’écriture à la lane gagnante.</p><pre aria-label="Modèle en C"><code>// v[registre][lane] ; M0 vaut 0 à 7.
+if (lane_active(exec, lane))
+    v[4 + m0][lane] = 0;</code></pre></article></li>
+<li id="isa-v_movrels_b32"><article><h3><code>v_movrels_b32 v24, v32</code></h3><p>Lit le VGPR de numéro 32 + M0 pour chaque lane active et copie son mot dans v24. Dans l’arbre, M0 est l’indice d’un enfant.</p><pre aria-label="Modèle en C"><code>if (lane_active(exec, lane))
+    v[24][lane] = v[32 + m0][lane];</code></pre></article></li>
+<li id="isa-s_lshr_b32"><article><h3><code>s_lshr_b32 s9, s9, 1</code></h3><p>Décale le mot scalaire vers la droite en insérant des zéros. Le compte vient des cinq bits bas de la dernière source. Le quotient par deux donne l’indice du parent dans l’arbre.</p><pre aria-label="Modèle en C"><code>s[9] &gt;&gt;= 1;</code></pre></article></li>
+<li id="isa-s_cmp_lg_u32"><article><h3><code>s_cmp_lg_u32 s13, 0</code></h3><p>Compare les deux mots scalaires et met SCC à un s’ils diffèrent. Ici SCC commande le retour en tête de la boucle tant que le compteur reste non nul.</p><pre aria-label="Modèle en C"><code>scc = s[13] != 0;</code></pre></article></li>
+<li id="isa-s_sub_u32"><article><h3><code>s_sub_u32 s13, s13, 1</code></h3><p>Soustrait le troisième opérande du deuxième modulo 2³² et écrit le résultat dans le premier. Le compteur est explicitement comparé à zéro par l’instruction suivante.</p><pre aria-label="Modèle en C"><code>s[13] -= 1u;</code></pre></article></li>
+<li id="isa-s_cmp_eq_u32"><article><h3><code>s_cmp_eq_u32 s9, 8</code></h3><p>Met SCC à un si les deux mots scalaires sont égaux. Le chemin fixe teste un numéro de feuille à la fois.</p><pre aria-label="Modèle en C"><code>scc = s[9] == 8u;</code></pre></article></li>
+<li id="isa-s_cmp_ge_u32"><article><h3><code>s_cmp_ge_u32 s9, 12</code></h3><p>Compare deux mots scalaires non signés et met SCC à un quand le premier est supérieur ou égal au second. Le chemin équilibré l’utilise pour diviser l’intervalle des feuilles.</p><pre aria-label="Modèle en C"><code>scc = s[9] &gt;= 12u;</code></pre></article></li>
+<li id="isa-s_branch"><article><h3><code>s_branch .Lleaf_end</code></h3><p>Branche au label sans consulter SCC. Les chemins fixes rejoignent ainsi la restauration commune du masque EXEC.</p><pre aria-label="Modèle en C"><code>goto leaf_end;</code></pre></article></li>
+</ol>
+<p>Références. <a href="https://docs.amd.com/api/khub/documents/UkT_UPQL21KfKAMUBFnZTw/content">Manuel ISA AMD RDNA 3 (PDF)</a> · <a href="https://llvm.org/docs/AMDGPUUsage.html">Guide LLVM AMDGPU et ABI HSA</a></p>
+</section>
+<script>
+const search = document.querySelector('#isa-search');
+const count = document.querySelector('#isa-count');
+const entries = [...document.querySelectorAll('#isa-list > li')];
+const normalize = value => value.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+const indexed = entries.map(entry => normalize(entry.textContent));
+function filterInstructions() {
+  const words = normalize(search.value).trim().split(/\s+/).filter(Boolean);
+  let visible = 0;
+  entries.forEach((entry, index) => {
+    entry.hidden = !words.every(word => indexed[index].includes(word));
+    if (!entry.hidden) visible++;
+  });
+  count.textContent = visible === 0 ? 'Aucune instruction trouvée' : visible + ' / ' + entries.length + ' instructions';
+}
+search.addEventListener('input', filterInstructions);
+filterInstructions();
+</script>
+</main>
+</html>

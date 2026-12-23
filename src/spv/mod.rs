@@ -2210,3 +2210,7 @@ fn half_bits(v: f32) -> u32 {
     }
     sign | h
 }
+
+pub(crate) mod muse;
+#[cfg(test)]
+pub(crate) mod muse_cycles;

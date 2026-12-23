@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="fr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini 008 — Softmax sur Radeon 780M</title>
+<style>
+:root { color-scheme: dark; font: 16px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 1040px; margin: auto; padding: 2rem 1rem 4rem; }
+h1 { font-size: clamp(2.2rem, 6vw, 3.8rem); line-height: 1.1; }
+h2 { margin-top: 2.5rem; }
+a, summary { color: #91e9cd; }
+.scroll, pre { overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: .5rem .65rem; border-bottom: 1px solid #435872; text-align: left; }
+pre { background: #1c2531; padding: 1rem; border-radius: .5rem; }
+details { margin: 1rem 0; }
+summary { cursor: pointer; }
+button { margin-top: .75rem; }
+figure { margin: 1rem 0; }
+svg { display: block; width: min(100%, 640px); }
+svg rect { fill: #173c36; }
+svg text { fill: #e8eef6; font: 16px system-ui; }
+svg .note { fill: #c7d6e5; font-size: 13px; }
+svg path { stroke: #91e9cd; stroke-width: 2; }
+</style>
+<main>
+<nav><a href="mini-780m.html">Rapport principal</a> · <a href="architecture-780m.html">Architecture</a> · <a href="wave32-wave64.html">Wave32 et wave64</a></nav>
+<h1>Mini 008 · Softmax sur Radeon 780M</h1>
+<p>Chaque work-group calcule le softmax stable d’une ligne FP32 dans un buffer Vulkan déjà rempli et accessible au GPU. Chaque ligne calcule le maximum, puis les exponentielles après soustraction du maximum, puis la somme et la normalisation. Les 1 024 lignes sont indépendantes.</p>
+<svg viewBox="0 0 640 340" role="img" aria-label="Étapes du softmax stable"><rect x="18" y="12" width="604" height="52" rx="8"/><text x="34" y="33">Lire la ligne</text><text x="34" y="53" class="note">64 ou 32 lanes, ou un groupe de 256</text><path d="M320 64v13"/><rect x="18" y="78" width="604" height="52" rx="8"/><text x="34" y="99">Réduire le maximum</text><text x="34" y="119" class="note">Échanges dans la wave · LDS entre waves</text><path d="M320 130v13"/><rect x="18" y="144" width="604" height="52" rx="8"/><text x="34" y="165">Calculer exp(x − max)</text><text x="34" y="185" class="note">Relecture, stockage privé ou staging LDS</text><path d="M320 196v13"/><rect x="18" y="210" width="604" height="52" rx="8"/><text x="34" y="231">Réduire la somme</text><text x="34" y="251" class="note">Échanges dans la wave · LDS entre waves</text><path d="M320 262v13"/><rect x="18" y="276" width="604" height="52" rx="8"/><text x="34" y="297">Normaliser et écrire</text><text x="34" y="317" class="note">Une sortie FP32 par colonne</text></svg><p><a href="mini-780m-009.html">Mini 009 · Softmax écrit en assembleur RDNA 3</a></p>
+<h2>Six variantes</h2><div class="scroll"><table><thead><tr><th scope="col">Variante</th><th scope="col">Work-items</th><th scope="col">Wave</th><th scope="col">Stockage et réduction</th></tr></thead><tbody><tr><td>w32-reread</td><td>32</td><td>32</td><td>Relit les logits dans le buffer pour le maximum, la somme et l’écriture.</td></tr><tr><td>w32-private</td><td>32</td><td>32</td><td>Garde les logits puis les exponentielles dans un tableau privé par invocation.</td></tr><tr><td>w64-private</td><td>64</td><td>64</td><td>Même stratégie privée avec une wave64.</td></tr><tr><td>wg256-reread</td><td>256</td><td>32</td><td>Relit les logits. La LDS sert uniquement à fusionner les réductions partielles de huit waves.</td></tr><tr><td>wg256-lds</td><td>256</td><td>32</td><td>Huit waves. Stocke également la ligne en LDS, d’abord les logits puis les exponentielles.</td></tr><tr><td>wg256-wave64-lds</td><td>256</td><td>64</td><td>Même stratégie LDS avec quatre waves64.</td></tr></tbody></table></div><h2>Temps GPU en µs pour 1 024 lignes</h2><div class="scroll"><table><thead><tr><th scope="col">Colonnes</th><th scope="col">w32-reread</th><th scope="col">w32-private</th><th scope="col">w64-private</th><th scope="col">wg256-reread</th><th scope="col">wg256-lds</th><th scope="col">wg256-wave64-lds</th></tr></thead><tbody><tr><td>17</td><td>7.01</td><td>6.73</td><td>6.85</td><td>47.73</td><td>45.49</td><td>27.69</td></tr><tr><td>32</td><td>7.01</td><td>6.73</td><td>6.81</td><td>47.69</td><td>45.45</td><td>27.69</td></tr><tr><td>64</td><td>9.26</td><td>7.61</td><td>6.93</td><td>48.13</td><td>45.89</td><td>29.05</td></tr><tr><td>127</td><td>19.68</td><td>15.71</td><td>11.18</td><td>60.55</td><td>51.70</td><td>31.62</td></tr><tr><td>256</td><td>52.74</td><td>44.36</td><td>32.54</td><td>68.33</td><td>55.71</td><td>32.50</td></tr><tr><td>1024</td><td>220.50</td><td>243.34</td><td>152.01</td><td>236.17</td><td>143.35</td><td>109.89</td></tr><tr><td>4096</td><td>1113.44</td><td>1516.72</td><td>1170.98</td><td>824.45</td><td>560.66</td><td>561.63</td></tr></tbody></table></div><figure><svg viewBox="0 0 620 594" role="img" aria-label="Durée relative des six variantes par taille"><text x="4" y="50">17</text><rect style="fill:#819abc" x="65" y="22" width="78.57" height="8" rx="2"><title>w32-reread : 7.01 µs</title></rect><rect style="fill:#aab4fd" x="65" y="32" width="75.44" height="8" rx="2"><title>w32-private : 6.73 µs</title></rect><rect style="fill:#8c8fff" x="65" y="42" width="76.78" height="8" rx="2"><title>w64-private : 6.85 µs</title></rect><rect style="fill:#ffb28b" x="65" y="52" width="535.00" height="8" rx="2"><title>wg256-reread : 47.73 µs</title></rect><rect style="fill:#64dbb0" x="65" y="62" width="509.89" height="8" rx="2"><title>wg256-lds : 45.49 µs</title></rect><rect style="fill:#67c9eb" x="65" y="72" width="310.37" height="8" rx="2"><title>wg256-wave64-lds : 27.69 µs</title></rect><text x="4" y="132">32</text><rect style="fill:#819abc" x="65" y="104" width="78.64" height="8" rx="2"><title>w32-reread : 7.01 µs</title></rect><rect style="fill:#aab4fd" x="65" y="114" width="75.50" height="8" rx="2"><title>w32-private : 6.73 µs</title></rect><rect style="fill:#8c8fff" x="65" y="124" width="76.40" height="8" rx="2"><title>w64-private : 6.81 µs</title></rect><rect style="fill:#ffb28b" x="65" y="134" width="535.00" height="8" rx="2"><title>wg256-reread : 47.69 µs</title></rect><rect style="fill:#64dbb0" x="65" y="144" width="509.87" height="8" rx="2"><title>wg256-lds : 45.45 µs</title></rect><rect style="fill:#67c9eb" x="65" y="154" width="310.63" height="8" rx="2"><title>wg256-wave64-lds : 27.69 µs</title></rect><text x="4" y="214">64</text><rect style="fill:#819abc" x="65" y="186" width="102.93" height="8" rx="2"><title>w32-reread : 9.26 µs</title></rect><rect style="fill:#aab4fd" x="65" y="196" width="84.59" height="8" rx="2"><title>w32-private : 7.61 µs</title></rect><rect style="fill:#8c8fff" x="65" y="206" width="77.03" height="8" rx="2"><title>w64-private : 6.93 µs</title></rect><rect style="fill:#ffb28b" x="65" y="216" width="535.00" height="8" rx="2"><title>wg256-reread : 48.13 µs</title></rect><rect style="fill:#64dbb0" x="65" y="226" width="510.10" height="8" rx="2"><title>wg256-lds : 45.89 µs</title></rect><rect style="fill:#67c9eb" x="65" y="236" width="322.91" height="8" rx="2"><title>wg256-wave64-lds : 29.05 µs</title></rect><text x="4" y="296">127</text><rect style="fill:#819abc" x="65" y="268" width="173.89" height="8" rx="2"><title>w32-reread : 19.68 µs</title></rect><rect style="fill:#aab4fd" x="65" y="278" width="138.81" height="8" rx="2"><title>w32-private : 15.71 µs</title></rect><rect style="fill:#8c8fff" x="65" y="288" width="98.78" height="8" rx="2"><title>w64-private : 11.18 µs</title></rect><rect style="fill:#ffb28b" x="65" y="298" width="535.00" height="8" rx="2"><title>wg256-reread : 60.55 µs</title></rect><rect style="fill:#64dbb0" x="65" y="308" width="456.80" height="8" rx="2"><title>wg256-lds : 51.70 µs</title></rect><rect style="fill:#67c9eb" x="65" y="318" width="279.38" height="8" rx="2"><title>wg256-wave64-lds : 31.62 µs</title></rect><text x="4" y="378">256</text><rect style="fill:#819abc" x="65" y="350" width="412.94" height="8" rx="2"><title>w32-reread : 52.74 µs</title></rect><rect style="fill:#aab4fd" x="65" y="360" width="347.32" height="8" rx="2"><title>w32-private : 44.36 µs</title></rect><rect style="fill:#8c8fff" x="65" y="370" width="254.78" height="8" rx="2"><title>w64-private : 32.54 µs</title></rect><rect style="fill:#ffb28b" x="65" y="380" width="535.00" height="8" rx="2"><title>wg256-reread : 68.33 µs</title></rect><rect style="fill:#64dbb0" x="65" y="390" width="436.19" height="8" rx="2"><title>wg256-lds : 55.71 µs</title></rect><rect style="fill:#67c9eb" x="65" y="400" width="254.46" height="8" rx="2"><title>wg256-wave64-lds : 32.50 µs</title></rect><text x="4" y="460">1024</text><rect style="fill:#819abc" x="65" y="432" width="484.78" height="8" rx="2"><title>w32-reread : 220.50 µs</title></rect><rect style="fill:#aab4fd" x="65" y="442" width="535.00" height="8" rx="2"><title>w32-private : 243.34 µs</title></rect><rect style="fill:#8c8fff" x="65" y="452" width="334.20" height="8" rx="2"><title>w64-private : 152.01 µs</title></rect><rect style="fill:#ffb28b" x="65" y="462" width="519.24" height="8" rx="2"><title>wg256-reread : 236.17 µs</title></rect><rect style="fill:#64dbb0" x="65" y="472" width="315.16" height="8" rx="2"><title>wg256-lds : 143.35 µs</title></rect><rect style="fill:#67c9eb" x="65" y="482" width="241.60" height="8" rx="2"><title>wg256-wave64-lds : 109.89 µs</title></rect><text x="4" y="542">4096</text><rect style="fill:#819abc" x="65" y="514" width="392.75" height="8" rx="2"><title>w32-reread : 1113.44 µs</title></rect><rect style="fill:#aab4fd" x="65" y="524" width="535.00" height="8" rx="2"><title>w32-private : 1516.72 µs</title></rect><rect style="fill:#8c8fff" x="65" y="534" width="413.05" height="8" rx="2"><title>w64-private : 1170.98 µs</title></rect><rect style="fill:#ffb28b" x="65" y="544" width="290.81" height="8" rx="2"><title>wg256-reread : 824.45 µs</title></rect><rect style="fill:#64dbb0" x="65" y="554" width="197.76" height="8" rx="2"><title>wg256-lds : 560.66 µs</title></rect><rect style="fill:#67c9eb" x="65" y="564" width="198.11" height="8" rx="2"><title>wg256-wave64-lds : 561.63 µs</title></rect></svg><figcaption>Pour chaque taille, les six barres suivent l’ordre des colonnes du tableau. La plus longue correspond au temps maximal de cette ligne.</figcaption></figure><p>Radeon 780M gfx1103 de mini, Mesa RADV 25.0.7, Linux 7.3.4+deb13-amd64. Chaque point est la médiane de trois médianes de 17 dispatchs mesurés après quatre dispatchs de chauffe. Un dispatch traite 1 024 lignes. L’ordre des variantes est tournant. Les timestamps GPU encadrent chaque dispatch. La compilation, l’allocation, le remplissage CPU et la référence CPU sont hors mesure. Les buffers sont réutilisés, donc la campagne ne représente pas un démarrage à froid.</p>
+<p>Toutes les 126 exécutions satisfont la référence CPU FP64, y compris les lignes constantes et les logits de grande amplitude. Erreur absolue maximale sur un élément de 1,71 × 10⁻⁷. Écart maximal de la somme d’une ligne à 1 de 2,24 × 10⁻⁷. Les seuils de validation sont respectivement 2 × 10⁻⁶ et 5 × 10⁻⁶.</p>
+<h2>Ce que montrent les mesures</h2><ul><li>Sur 17 et 32 colonnes, une wave32 avec tableau privé est la plus rapide dans cette série, autour de 6,73 µs par dispatch. À 64 et 127, une wave64 privée prend l’avantage.</li><li>À 256 colonnes, les médianes de wave64 privée et de LDS avec waves64 sont proches, à 32,54 et 32,50 µs. Les mesures ne départagent pas ces deux choix. À taille de groupe et largeur de wave identiques, le staging LDS wave32 passe de 68,33 à 55,71 µs face à la relecture.</li><li>À 1 024 colonnes, la variante LDS wave64 obtient 109,89 µs. À 4 096, les variantes LDS wave32 et wave64 sont proches, à 560,67 et 561,63 µs. Avec huit waves32, garder les données en LDS passe de 824,45 à 560,67 µs face à la relecture, soit environ 1,47×.</li><li>Le rapport ACO de la wave32 privée à 4 096 indique 16 384 octets de scratch. À 256 et 1 024, il indique zéro scratch. La variante privée change donc de stockage selon la taille. La variante LDS à 4 096 indique une allocation de 16 896 octets.</li></ul><h2>Compteurs matériels</h2><ul><li>Les PMU du contrôleur mémoire amd_umc sont exposées par Linux. perf stat -a a effectivement lu umc_cas_cmd.rd. C’est une mesure système agrégée, qui inclut d’autres demandeurs que le GPU. Elle n’est pas attribuable à notre dispatch et n’entre pas dans le tableau.</li><li>VK_KHR_performance_query est absent sur cette installation. Le code Mesa 25.0.7 limite cette extension à GFX10.3, tandis que le 780M est GFX11. Cela décrit la décision du pilote pour cet accès Vulkan.</li><li>RADV possède un second chemin, la capture RGP avec SQTT et SPM. Après redémarrage, la capture courte du softmax LDS (64 lignes de 256 colonnes, un dispatch en wave32) a été rapatriée et décodée. Elle contient une trace SQTT et un bloc SPM avec 344 échantillons, 96 séries 16 bits et un intervalle encodé de 4 096. Les séries se répartissent entre TCP (24), SQ_WGP (48), GL1C (16) et GL2C (8). 88 séries contiennent au moins une valeur non nulle. Ces séries couvrent la fenêtre de capture, qui inclut la mise en route et l’arrêt de la trace.</li><li>RADV_DEBUG=shaderstats fournit des statistiques statiques ACO, dont VGPR, LDS et scratch. Ces chiffres décrivent le code compilé. Les timestamps de la campagne donnent la durée GPU. Les deux sources répondent à des questions différentes.</li></ul><h2>Capture RGP vérifiée</h2><p><a href="softmax/wg256-lds-256-spm.csv">Échantillons SPM bruts</a></p><p>Le CSV conserve les timestamps bruts et identifie chaque série par bloc, instance et événement. La capture utilise le shader Vulkan de Mini 008.</p><pre><code># Dans measure.c, régler rows = 64, samples = 1 et warmup = 0.
+cc -O2 -Wall -Wextra -Werror measure.c -lvulkan -lm -o measure-rgp
+glslc -O --target-env=vulkan1.3 -DWIDTH=256 -DSUBGROUP=32 -DSTRATEGY=2 -DCAPACITY=256 softmax.comp -o wg256-lds-256.spv
+MESA_VK_TRACE=rgp MESA_VK_TRACE_PER_SUBMIT=1 RADV_THREAD_TRACE_CACHE_COUNTERS=true ./measure-rgp 256 wg256-lds-256.spv 32</code></pre><h2>Reproduction et sources commentées</h2><p>Depuis le HTML, copier ou télécharger softmax.comp, measure.c et campaign.sh dans un même dossier sur mini, puis lancer bash campaign.sh &gt; results.csv. Il faut glslc, un compilateur C et les bibliothèques de développement Vulkan. Pour les statistiques d’une variante compilée, lancer MESA_SHADER_CACHE_DISABLE=true RADV_DEBUG=shaderstats ./measure 256 w32-private-256.spv 32. Le dernier argument fixe la largeur de wave.</p>
+<details><summary>softmax.comp</summary><button type="button" data-source="softmax.comp">Télécharger softmax.comp</button><pre><code id="softmax.comp">#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = WIDTH) in;
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint n; };
+#if WIDTH &gt; SUBGROUP
+shared float partial[WIDTH / SUBGROUP];
+shared float combined;
+#endif
+#if STRATEGY == 2
+shared float staged[CAPACITY];
+#endif
+
+// The pipeline fixes the subgroup width. Wider workgroups merge partials in LDS.
+float row_max(float value)
+{
+    float result = subgroupMax(value);
+#if WIDTH &gt; SUBGROUP
+    if (subgroupElect())
+        partial[gl_SubgroupID] = result;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        for (uint w = 1; w &lt; WIDTH / SUBGROUP; ++w)
+            result = max(result, partial[w]);
+        combined = result;
+    }
+    barrier();
+    result = combined;
+    barrier(); // All waves must read combined before reuse by the sum.
+#endif
+    return result;
+}
+
+float row_sum(float value)
+{
+    float result = subgroupAdd(value);
+#if WIDTH &gt; SUBGROUP
+    if (subgroupElect())
+        partial[gl_SubgroupID] = result;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        for (uint w = 1; w &lt; WIDTH / SUBGROUP; ++w)
+            result += partial[w];
+        combined = result;
+    }
+    barrier();
+    result = combined;
+#endif
+    return result;
+}
+
+void main()
+{
+    uint lane = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.x * n;
+    float maximum = uintBitsToFloat(0xff800000u);
+#if STRATEGY == 1
+    // Fixed slots per invocation. Inspect ISA before assuming VGPR residency.
+    float held[(CAPACITY + WIDTH - 1) / WIDTH];
+#endif
+    for (uint i = lane; i &lt; n; i += WIDTH) {
+        float value = x[base + i];
+        maximum = max(maximum, value);
+#if STRATEGY == 1
+        held[i / WIDTH] = value;
+#elif STRATEGY == 2
+        staged[i] = value;
+#endif
+    }
+    maximum = row_max(maximum);
+    float sum = 0.0;
+    for (uint i = lane; i &lt; n; i += WIDTH) {
+#if STRATEGY == 1
+        float numerator = exp(held[i / WIDTH] - maximum);
+        held[i / WIDTH] = numerator;
+#elif STRATEGY == 2
+        float numerator = exp(staged[i] - maximum);
+        staged[i] = numerator;
+#else
+        float numerator = exp(x[base + i] - maximum);
+#endif
+        sum += numerator;
+    }
+    float inverse = 1.0 / row_sum(sum);
+    for (uint i = lane; i &lt; n; i += WIDTH) {
+#if STRATEGY == 1
+        float numerator = held[i / WIDTH];
+#elif STRATEGY == 2
+        float numerator = staged[i];
+#else
+        float numerator = exp(x[base + i] - maximum);
+#endif
+        y[base + i] = numerator * inverse;
+    }
+}
+</code></pre></details>
+<details><summary>measure.c</summary><button type="button" data-source="measure.c">Télécharger measure.c</button><pre><code id="measure.c">#include &lt;vulkan/vulkan.h&gt;
+#include &lt;math.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+
+#define CHECK(expr) do { VkResult r = (expr); if (r != VK_SUCCESS) { \
+    fprintf(stderr, &quot;%s -&gt; %d\n&quot;, #expr, r); exit(1); } } while (0)
+
+enum { rows = 1024, samples = 17, warmup = 4 };
+
+static int compare(const void *pa, const void *pb)
+{
+    double a = *(const double *)pa, b = *(const double *)pb;
+    return (a &gt; b) - (a &lt; b);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        fprintf(stderr, &quot;usage: %s columns shader.spv wave\n&quot;, argv[0]);
+        return 1;
+    }
+    uint32_t n = strtoul(argv[1], NULL, 10);
+    uint32_t wave = strtoul(argv[3], NULL, 10);
+    if (!n || n &gt; 4096 || (wave != 32 &amp;&amp; wave != 64))
+        return 1;
+    VkDeviceSize bytes = (VkDeviceSize)n * rows * sizeof(float);
+    VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ici = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&amp;app};
+    VkInstance inst;
+    CHECK(vkCreateInstance(&amp;ici, NULL, &amp;inst));
+    uint32_t count = 0;
+    CHECK(vkEnumeratePhysicalDevices(inst, &amp;count, NULL));
+    VkPhysicalDevice *physical = calloc(count, sizeof(*physical));
+    CHECK(vkEnumeratePhysicalDevices(inst, &amp;count, physical));
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props;
+    for (uint32_t i = 0; i &lt; count; ++i) {
+        vkGetPhysicalDeviceProperties(physical[i], &amp;props);
+        if (props.vendorID == 0x1002 &amp;&amp; props.deviceID == 0x15bf) {
+            gpu = physical[i];
+            break;
+        }
+    }
+    free(physical);
+    if (!gpu) {
+        fputs(&quot;Radeon 780M 1002:15bf unavailable\n&quot;, stderr);
+        return 1;
+    }
+    uint32_t ext_count = 0;
+    CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &amp;ext_count, NULL));
+    VkExtensionProperties *extensions = calloc(ext_count, sizeof(*extensions));
+    CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &amp;ext_count, extensions));
+    int perf_query = 0;
+    for (uint32_t i = 0; i &lt; ext_count; ++i)
+        perf_query |= strcmp(extensions[i].extensionName, VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME) == 0;
+    free(extensions);
+
+    VkPhysicalDeviceSubgroupSizeControlProperties widths = {
+        .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext=&amp;widths};
+    vkGetPhysicalDeviceProperties2(gpu, &amp;p2);
+    VkPhysicalDeviceSubgroupSizeControlFeatures subgroup = {
+        .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+    VkPhysicalDeviceFeatures2 f2 = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext=&amp;subgroup};
+    vkGetPhysicalDeviceFeatures2(gpu, &amp;f2);
+    if (!subgroup.subgroupSizeControl || !subgroup.computeFullSubgroups ||
+        widths.minSubgroupSize &gt; wave || widths.maxSubgroupSize &lt; wave ||
+        !(widths.requiredSubgroupSizeStages &amp; VK_SHADER_STAGE_COMPUTE_BIT))
+        return 1;
+
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &amp;count, NULL);
+    VkQueueFamilyProperties *families = calloc(count, sizeof(*families));
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &amp;count, families);
+    uint32_t family = 0;
+    while (family &lt; count &amp;&amp; (!(families[family].queueFlags &amp; VK_QUEUE_COMPUTE_BIT) ||
+                              !families[family].timestampValidBits))
+        ++family;
+    if (family == count)
+        return 1;
+    uint32_t bits = families[family].timestampValidBits;
+    free(families);
+    fprintf(stderr, &quot;%s | timestamp %.3f ns / %u bits | VK_KHR_performance_query=%d\n&quot;,
+            props.deviceName, props.limits.timestampPeriod, bits, perf_query);
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci = {.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex=family, .queueCount=1, .pQueuePriorities=&amp;priority};
+    VkDeviceCreateInfo dci = {.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext=&amp;subgroup, .queueCreateInfoCount=1, .pQueueCreateInfos=&amp;qci};
+    VkDevice device;
+    CHECK(vkCreateDevice(gpu, &amp;dci, NULL, &amp;device));
+    VkQueue queue;
+    vkGetDeviceQueue(device, family, 0, &amp;queue);
+
+    VkBuffer buffers[2];
+    VkDeviceMemory memory[2];
+    float *mapped[2];
+    VkDescriptorBufferInfo buffers_info[2];
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &amp;mp);
+    for (unsigned i = 0; i &lt; 2; ++i) {
+        VkBufferCreateInfo bci = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size=bytes, .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        CHECK(vkCreateBuffer(device, &amp;bci, NULL, &amp;buffers[i]));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, buffers[i], &amp;req);
+        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        uint32_t type = 0;
+        while (type &lt; mp.memoryTypeCount &amp;&amp; (!(req.memoryTypeBits &amp; (1u &lt;&lt; type)) ||
+               (mp.memoryTypes[type].propertyFlags &amp; want) != want))
+            ++type;
+        if (type == mp.memoryTypeCount)
+            return 1;
+        VkMemoryAllocateInfo mai = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize=req.size, .memoryTypeIndex=type};
+        CHECK(vkAllocateMemory(device, &amp;mai, NULL, &amp;memory[i]));
+        CHECK(vkBindBufferMemory(device, buffers[i], memory[i], 0));
+        void *ptr;
+        CHECK(vkMapMemory(device, memory[i], 0, bytes, 0, &amp;ptr));
+        mapped[i] = ptr;
+        buffers_info[i] = (VkDescriptorBufferInfo){buffers[i], 0, bytes};
+    }
+    // Finite rows with repeated, shifted and wide-range logits.
+    for (uint32_t row = 0; row &lt; rows; ++row)
+        for (uint32_t col = 0; col &lt; n; ++col) {
+            uint32_t hash = (row * n + col + 1u) * UINT32_C(2654435761);
+            mapped[0][row * n + col] = row % 7 == 0 ? 80.0f :
+                ((float)(hash &gt;&gt; 16) / 65535.0f - 0.5f) * (row % 3 == 0 ? 180.0f : 20.0f)
+                + (row % 2 == 0 ? 90.0f : -90.0f);
+            mapped[1][row * n + col] = NAN;
+        }
+
+    VkDescriptorSetLayoutBinding bindings[2];
+    for (unsigned i = 0; i &lt; 2; ++i)
+        bindings[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo dlci = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount=2, .pBindings=bindings};
+    VkDescriptorSetLayout layout;
+    CHECK(vkCreateDescriptorSetLayout(device, &amp;dlci, NULL, &amp;layout));
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+    VkDescriptorPoolCreateInfo dpci = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets=1, .poolSizeCount=1, .pPoolSizes=&amp;ps};
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(device, &amp;dpci, NULL, &amp;pool));
+    VkDescriptorSetAllocateInfo dsai = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool=pool, .descriptorSetCount=1, .pSetLayouts=&amp;layout};
+    VkDescriptorSet ds;
+    CHECK(vkAllocateDescriptorSets(device, &amp;dsai, &amp;ds));
+    VkWriteDescriptorSet writes[2];
+    for (unsigned i = 0; i &lt; 2; ++i)
+        writes[i] = (VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet=ds, .dstBinding=i, .descriptorCount=1,
+            .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&amp;buffers_info[i]};
+    vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(n)};
+    VkPipelineLayoutCreateInfo plci = {.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount=1, .pSetLayouts=&amp;layout, .pushConstantRangeCount=1, .pPushConstantRanges=&amp;range};
+    VkPipelineLayout pl;
+    CHECK(vkCreatePipelineLayout(device, &amp;plci, NULL, &amp;pl));
+    FILE *f = fopen(argv[2], &quot;rb&quot;);
+    if (!f || fseek(f, 0, SEEK_END))
+        return 1;
+    long size = ftell(f);
+    if (size &lt;= 0 || size % 4 || fseek(f, 0, SEEK_SET))
+        return 1;
+    uint32_t *code = malloc((size_t)size);
+    if (!code || fread(code, 1, (size_t)size, f) != (size_t)size)
+        return 1;
+    fclose(f);
+    VkShaderModuleCreateInfo smci = {.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize=(size_t)size, .pCode=code};
+    VkShaderModule module;
+    CHECK(vkCreateShaderModule(device, &amp;smci, NULL, &amp;module));
+    free(code);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_width = {
+        .sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize=wave};
+    VkComputePipelineCreateInfo cpci = {.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .layout=pl, .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .pNext=&amp;subgroup_width, .flags=VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+        .stage=VK_SHADER_STAGE_COMPUTE_BIT, .module=module, .pName=&quot;main&quot;}};
+    VkPipeline pipeline;
+    CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &amp;cpci, NULL, &amp;pipeline));
+
+    VkQueryPoolCreateInfo qpci = {.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType=VK_QUERY_TYPE_TIMESTAMP, .queryCount=2 * (samples + warmup)};
+    VkQueryPool queries;
+    CHECK(vkCreateQueryPool(device, &amp;qpci, NULL, &amp;queries));
+    VkCommandPoolCreateInfo pci = {.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex=family};
+    VkCommandPool commands;
+    CHECK(vkCreateCommandPool(device, &amp;pci, NULL, &amp;commands));
+    VkCommandBufferAllocateInfo cbai = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool=commands, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1};
+    VkCommandBuffer cmd;
+    CHECK(vkAllocateCommandBuffers(device, &amp;cbai, &amp;cmd));
+    VkCommandBufferBeginInfo begin = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(vkBeginCommandBuffer(cmd, &amp;begin));
+    vkCmdResetQueryPool(cmd, queries, 0, qpci.queryCount);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &amp;ds, 0, NULL);
+    vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(n), &amp;n);
+    VkMemoryBarrier order = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT};
+    for (uint32_t i = 0; i &lt; samples + warmup; ++i) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 2*i);
+        vkCmdDispatch(cmd, rows, 1, 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 2*i+1);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &amp;order, 0, NULL, 0, NULL);
+    }
+    order.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &amp;order, 0, NULL, 0, NULL);
+    CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&amp;cmd};
+    CHECK(vkQueueSubmit(queue, 1, &amp;submit, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(queue));
+    uint64_t ticks[2 * (samples + warmup)];
+    CHECK(vkGetQueryPoolResults(device, queries, 0, qpci.queryCount, sizeof(ticks), ticks,
+        sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    double times[samples];
+    uint64_t mask = UINT64_MAX &gt;&gt; (64 - bits);
+    for (unsigned i = 0; i &lt; samples; ++i) {
+        unsigned q = 2 * (i + warmup);
+        times[i] = ((ticks[q+1] - ticks[q]) &amp; mask) * props.limits.timestampPeriod / 1000.0;
+    }
+    qsort(times, samples, sizeof(times[0]), compare);
+
+    // Independent stable FP64 reference and normalization check for every row.
+    double worst = 0, worst_sum = 0;
+    unsigned errors = 0;
+    for (unsigned row = 0; row &lt; rows; ++row) {
+        const float *input = mapped[0] + row*n;
+        const float *out = mapped[1] + row*n;
+        double max = -INFINITY, sum = 0, out_sum = 0;
+        for (unsigned i = 0; i &lt; n; ++i)
+            max = fmax(max, input[i]);
+        for (unsigned i = 0; i &lt; n; ++i)
+            sum += exp(input[i] - max);
+        for (unsigned i = 0; i &lt; n; ++i) {
+            double reference = exp(input[i] - max) / sum;
+            double error = fabs(out[i] - reference);
+            worst = fmax(worst, error);
+            out_sum += out[i];
+            errors += !isfinite(out[i]) || out[i] &lt; 0 || error &gt; 2e-6;
+        }
+        worst_sum = fmax(worst_sum, fabs(out_sum - 1.0));
+        errors += !isfinite(out_sum) || fabs(out_sum - 1.0) &gt; 5e-6;
+    }
+    printf(&quot;%u,%s,%.3f,%.3f,%.3f,%.3g,%.3g,%u\n&quot;, n, argv[2], times[0],
+           times[samples/2], times[samples-1], worst, worst_sum, errors);
+
+    vkDestroyCommandPool(device, commands, NULL);
+    vkDestroyQueryPool(device, queries, NULL);
+    vkDestroyPipeline(device, pipeline, NULL);
+    vkDestroyShaderModule(device, module, NULL);
+    vkDestroyPipelineLayout(device, pl, NULL);
+    vkDestroyDescriptorPool(device, pool, NULL);
+    vkDestroyDescriptorSetLayout(device, layout, NULL);
+    for (unsigned i = 0; i &lt; 2; ++i) {
+        vkUnmapMemory(device, memory[i]);
+        vkDestroyBuffer(device, buffers[i], NULL);
+        vkFreeMemory(device, memory[i], NULL);
+    }
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(inst, NULL);
+    return errors != 0;
+}
+</code></pre></details>
+<details><summary>campaign.sh</summary><button type="button" data-source="campaign.sh">Télécharger campaign.sh</button><pre><code id="campaign.sh">#!/usr/bin/env bash
+set -euo pipefail
+
+cc -O2 -Wall -Wextra -Werror measure.c -lvulkan -lm -o measure
+sizes=(17 32 64 127 256 1024 4096)
+variants=(w32-reread w32-private w64-private wg256-reread wg256-lds wg256-wave64-lds)
+for n in &quot;${sizes[@]}&quot;; do
+    for variant in &quot;${variants[@]}&quot;; do
+        case &quot;$variant&quot; in
+            w32-reread)       width=32;  wave=32; strategy=0 ;;
+            w32-private)      width=32;  wave=32; strategy=1 ;;
+            w64-private)      width=64;  wave=64; strategy=1 ;;
+            wg256-reread)     width=256; wave=32; strategy=0 ;;
+            wg256-lds)        width=256; wave=32; strategy=2 ;;
+            wg256-wave64-lds) width=256; wave=64; strategy=2 ;;
+        esac
+        glslc -O --target-env=vulkan1.3 -DWIDTH=&quot;$width&quot; -DSUBGROUP=&quot;$wave&quot; \
+            -DSTRATEGY=&quot;$strategy&quot; -DCAPACITY=&quot;$n&quot; softmax.comp -o &quot;$variant-$n.spv&quot;
+    done
+done
+printf &#x27;round,n,shader,min_us,median_us,max_us,max_abs_error,max_sum_error,errors\n&#x27;
+# Rotate variant order and alternate the direction of the size sweep.
+for round in 0 1 2; do
+    for ((j=0; j&lt;${#sizes[@]}; ++j)); do
+        index=$j
+        if (( round % 2 )); then index=$((${#sizes[@]} - 1 - j)); fi
+        n=${sizes[index]}
+        for ((k=0; k&lt;${#variants[@]}; ++k)); do
+            variant=${variants[(k + 2 * round) % ${#variants[@]}]}
+            wave=32
+            if [[ &quot;$variant&quot; == *64* ]]; then wave=64; fi
+            printf &#x27;%s,%s\n&#x27; &quot;$((round + 1))&quot; &quot;$(./measure &quot;$n&quot; &quot;$variant-$n.spv&quot; &quot;$wave&quot;)&quot;
+        done
+    done
+done
+</code></pre></details>
+<p><a href="softmax/README.md">Rapport Markdown</a> · <a href="softmax/results.csv">Temps et erreurs par passage</a> · <a href="softmax/shader-stats.csv">Statistiques ACO</a></p>
+<h2>Sources</h2>
+<p><a href="https://github.com/chaotic-cx/mesa-mirror/blob/mesa-25.0.7/src/amd/vulkan/radv_physical_device.c#L55-L62">Filtre des compteurs dans Mesa 25.0.7</a></p><p><a href="https://github.com/chaotic-cx/mesa-mirror/blob/mesa-25.0.7/src/amd/vulkan/radv_sqtt.c#L543-L561">Chemin SQTT/SPM de RADV 25.0.7</a></p><p><a href="https://github.com/chaotic-cx/mesa-mirror/blob/mesa-25.0.7/docs/envvars.rst">Variables de capture Mesa 25.0.7</a></p></main>
+<script>
+for (const button of document.querySelectorAll('button[data-source]')) {
+  button.addEventListener('click', () => {
+    const name = button.dataset.source;
+    const source = document.getElementById(name).textContent;
+    const url = URL.createObjectURL(new Blob([source], {type:'text/plain;charset=utf-8'}));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
+</script></html>

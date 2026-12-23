@@ -49,3 +49,5 @@ pub mod gpt_oss_flash;
 pub mod gpt_oss_split;
 pub mod gpt_oss_decode;
 pub mod nemochonk;
+
+pub mod muse;

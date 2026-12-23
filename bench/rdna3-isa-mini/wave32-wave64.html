@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wave32 et wave64 — chemins de calcul du 780M</title>
+<style>
+:root { color-scheme: dark; font: 17px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 860px; margin: auto; padding: 3rem 1.25rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: .4rem 0 1rem; }
+h2 { margin-top: 2rem; }
+small, dt { color: #b7c5d6; }
+strong, a { color: #90e9ce; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; }
+dl div, pre { background: #1c2531; padding: .85rem 1rem; border-radius: .55rem; }
+dd { margin: 0; font-size: 1.25rem; font-weight: 650; }
+pre { overflow: auto; font-size: .85rem; }
+summary { cursor: pointer; color: #90e9ce; }
+details { margin: 1rem 0; }
+.asm .comment { color: #a6b5c8; font-style: italic; }
+.asm .directive { color: #d6adff; }
+.asm .label { color: #f7d58a; font-weight: 650; }
+.asm .register { color: #8ed3ff; }
+.asm .number { color: #ffba97; }
+.asm .opcode { color: #90e9ce; }
+#isa-search { display: block; width: min(100%, 34rem); box-sizing: border-box; padding: .65rem; margin-top: .4rem; font: inherit; border: 1px solid #71839b; border-radius: .4rem; }
+#isa-list h3 { overflow-wrap: anywhere; color: #90e9ce; }
+#isa-list li { margin-bottom: 1.5rem; }
+svg { display:block; width:100%; height:auto; font: 16px system-ui; }
+svg text { text-anchor:middle; fill:#edf5ff; font-weight:650; }
+svg .sub { fill:#c6d6e7; font-size:14px; font-weight:400; }
+svg .lane { font-size:12px; }
+svg rect { stroke-width:1.2; }
+svg .panel { fill:#182333; stroke:#435872; }
+svg .cyan { fill:#173741; stroke:#7ad6ec; }
+svg .purple { fill:#312848; stroke:#bda0f2; }
+svg .green { fill:#193b35; stroke:#80dec0; }
+svg .gold { fill:#3a3122; stroke:#e9c579; }
+svg .arrow { fill:none; stroke:#9bb6d5; stroke-width:2; }
+figure { margin: 0 0 2rem; }
+figcaption { margin-top:.75rem; color:#b7c5d6; }
+@media(max-width:600px) { figure { overflow-x:auto; } svg { min-width:630px; } }
+</style>
+<main>
+<nav><a href="architecture-780m.html">Architecture du Radeon 780M</a> · <a href="mini-780m-003.html">Essais d’addition vectorielle</a></nav>
+<h1>Wave32 et wave64 sur le Radeon 780M</h1>
+<p>Pour 64 additions indépendantes, une wave64 fait passer les 64 éléments en deux fois 32 sur un chemin de calcul. Deux waves32 rendent les deux moitiés du travail indépendantes pour l’ordonnanceur. Le point à visualiser est le nombre de chemins de calcul sur lesquels ce travail peut avancer.</p>
+<h2>Les blocs physiques</h2>
+<figure><svg role="img" aria-label="Deux blocs SIMD32 dans un CU" viewBox="0 0 820 280"><title>Deux blocs SIMD32 dans un CU</title><rect class="panel" x="15" y="10" width="790" height="255" rx="9"/><text x="410.0" y="142.5"></text><text class="" x="410" y="42">Un CU physique du Radeon 780M</text><rect class="green" x="38" y="60" width="363" height="112" rx="9"/><text x="219.5" y="113.0">SIMD32 A</text><text class="sub" x="219.5" y="134.0">32 voies de calcul vectoriel distinctes</text><rect class="cyan" x="63.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="72.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="82.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="92.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="102.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="112.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="121.80000000000001" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="131.60000000000002" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="141.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="151.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="161.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="170.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="180.60000000000002" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="190.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="200.20000000000002" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="210.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="219.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="229.60000000000002" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="239.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="249.20000000000002" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="259.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="268.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="278.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="288.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="298.20000000000005" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="308.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="317.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="327.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="337.40000000000003" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="347.20000000000005" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="357.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="366.8" y="133" width="7" height="17" rx="1"/><rect class="green" x="419" y="60" width="363" height="112" rx="9"/><text x="600.5" y="113.0">SIMD32 B</text><text class="sub" x="600.5" y="134.0">32 voies de calcul vectoriel distinctes</text><rect class="cyan" x="444.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="453.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="463.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="473.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="483.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="493.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="502.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="512.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="522.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="532.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="542.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="551.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="561.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="571.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="581.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="591.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="600.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="610.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="620.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="630.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="640.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="649.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="659.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="669.4" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="679.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="689.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="698.8" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="708.6" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="718.4000000000001" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="728.2" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="738.0" y="133" width="7" height="17" rx="1"/><rect class="cyan" x="747.8" y="133" width="7" height="17" rx="1"/><rect class="purple" x="38" y="193" width="744" height="52" rx="9"/><text x="410.0" y="224.0">Chemin mémoire vectoriel partagé</text></svg><figcaption>Chaque petit rectangle représente une voie dans le modèle fonctionnel. AMD documente deux SIMD32 par CU. Le chemin mémoire est partagé par les deux blocs.</figcaption></figure>
+<h2>64 additions dans une seule wave64</h2>
+<figure><svg role="img" aria-label="Deux passages successifs sur le SIMD32 A" viewBox="0 0 820 215"><title>Deux passages successifs sur le SIMD32 A</title><rect class="panel" x="185" y="14" width="301" height="50" rx="9"/><text x="335.5" y="44.0">Première passe</text><rect class="panel" x="499" y="14" width="301" height="50" rx="9"/><text x="649.5" y="44.0">Deuxième passe</text><text class="" x="95" y="102">SIMD32 A</text><rect class="green" x="185" y="75" width="301" height="53" rx="9"/><text x="335.5" y="98.5">Wave W · lanes 0–31</text><text class="sub" x="335.5" y="119.5">32 additions</text><rect class="green" x="499" y="75" width="301" height="53" rx="9"/><text x="649.5" y="98.5">Wave W · lanes 32–63</text><text class="sub" x="649.5" y="119.5">32 additions</text><text class="" x="95" y="173">SIMD32 B</text><rect class="panel" x="185" y="146" width="615" height="51" rx="9"/><text x="492.5" y="176.5">Disponible pour une autre wave</text></svg><figcaption>La même instruction vectorielle traite d’abord les 32 lanes basses, puis les 32 lanes hautes. Les deux passes appartiennent à la même wave et partagent son état scalaire.</figcaption></figure>
+<h2>Les mêmes 64 additions dans deux waves32</h2>
+<figure><svg role="img" aria-label="Deux waves indépendantes, une sur chaque SIMD32 du même CU" viewBox="0 0 820 220"><title>Deux waves indépendantes, une sur chaque SIMD32 du même CU</title><rect class="panel" x="185" y="14" width="615" height="50" rx="9"/><text x="492.5" y="44.0">Créneau d’exécution commun possible</text><text class="" x="95" y="102">SIMD32 A</text><rect class="green" x="185" y="75" width="615" height="56" rx="9"/><text x="492.5" y="100.0">Wave A · indices 0–31</text><text class="sub" x="492.5" y="121.0">32 additions</text><text class="" x="95" y="173">SIMD32 B</text><rect class="cyan" x="185" y="146" width="615" height="56" rx="9"/><text x="492.5" y="171.0">Wave B · indices 32–63</text><text class="sub" x="492.5" y="192.0">32 additions</text></svg><figcaption>Les deux waves peuvent avancer sur des SIMD différents, y compris au sein du même CU. Le schéma montre un recouvrement possible pour des waves prêtes. Il ne représente ni un placement imposé par HSA, ni une chronologie mesurée.</figcaption></figure>
+<h2>Ce que cela peut changer dans Herbert</h2>
+<p>Avec wave32, l’ordonnanceur dispose de waves plus petites et indépendantes. Le découpage de la tuile change aussi quels éléments partagent une wave. Cela peut modifier la proportion de lanes utiles, les réductions entre lanes, les VGPR nécessaires et le nombre de waves que le matériel garde résidentes. Avec wave64, davantage de lanes partagent le même chargement scalaire et le même flot de contrôle.</p>
+<p>Sur mini, la sélection QSA optimisée prend 33,23 µs en wave64 et 36,62 µs en wave32 pour le cas aléatoire de 1 000 groupes. Pour 513 groupes, on mesure 32,15 et 32,05 µs respectivement. Ces points concernent la sélection QSA. La mesure du kernel Herbert qui a motivé le passage en wave32 reste à identifier. <a href="https://github.com/xigh/herbert-vk-q4/tree/3ca9f99248375983529e1925c6ca7fe923e20676/bench/780m">Rapport QSA et mesures brutes</a></p>
+<p>Les essais d’addition vectorielle vérifient les résultats en wave32. Pour isoler l’effet de la largeur de wave, il faudrait mesurer la même tuile et le même travail utile dans les deux modes, puis lire ensemble le temps GPU, le désassemblage et le nombre de VGPR alloués.</p>
+<h2>Sources</h2>
+<ul>
+<li><a href="https://docs.amd.com/api/khub/documents/UkT_UPQL21KfKAMUBFnZTw/content#page=18">AMD RDNA 3 ISA, exécution wave64</a></li>
+<li><a href="https://rocm-handbook.amd.com/_/downloads/amd-rocm-programming-guide/en/docs-7.2.3/pdf/#page=60">Schéma du WGP RDNA 3 dans le guide AMD ROCm</a></li>
+</ul>
+</main></html>

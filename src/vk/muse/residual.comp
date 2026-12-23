@@ -1,0 +1,63 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+// One row, two consecutive centered RMSNorm operations. Preserve the FP32
+// residual for the next addition and emit the next projection's packed input.
+layout(local_size_x=256) in;
+layout(binding=0) readonly buffer Projected { float x[]; };
+layout(binding=1) readonly buffer Post { uint post[]; };
+layout(binding=2) readonly buffer Next { uint pre[]; };
+layout(binding=3) buffer Residual { float y[]; };
+layout(binding=4) writeonly buffer Packed { float16_t a[]; };
+shared float partial[8];
+float reduce_sum(float v){
+    float p=subgroupAdd(v);
+    if(gl_SubgroupInvocationID==0) partial[gl_SubgroupID]=p;
+    barrier();
+    p=gl_SubgroupInvocationID<8?partial[gl_SubgroupInvocationID]:0;
+    barrier();
+    return subgroupAdd(p);
+}
+float centered(uint w,uint i) {
+#ifdef HALF_W
+    return 1.+unpackHalf2x16(w)[i%2];
+#else
+    return 1.+uintBitsToFloat((w<<((1u-i%2)*16))&0xffff0000u);
+#endif
+}
+void main() {
+    uint t=gl_LocalInvocationIndex,row=gl_WorkGroupID.x;
+    uint start=row*6656+t;
+    float values[26];
+#ifdef PRELOAD
+    float skip[26];
+#endif
+    float sum=0.;
+    for(uint j=0;j<26;j++){
+        float f=x[start+j*256];
+#ifdef PRELOAD
+        skip[j]=y[start+j*256];
+#endif
+        values[j]=f;
+        sum+=f*f;
+    }
+    float scale=inversesqrt(reduce_sum(sum)/6656.+1e-8);
+    sum=0.;
+    for(uint j=0;j<26;j++){
+        uint i=t+j*256;
+#ifdef PRELOAD
+        float f=values[j]*scale*centered(post[i/2],t)+skip[j];
+#else
+        float f=values[j]*scale*centered(post[i/2],t)+y[start+j*256];
+#endif
+        y[start+j*256]=f;
+        values[j]=f;
+        sum+=f*f;
+    }
+    scale=inversesqrt(reduce_sum(sum)/6656.+1e-5);
+    for(uint j=0;j<26;j++){
+        uint i=t+j*256;
+        a[(i/64*256+row)*64+i%64]=float16_t(values[j]*scale*centered(pre[i/2],t));
+    }
+}

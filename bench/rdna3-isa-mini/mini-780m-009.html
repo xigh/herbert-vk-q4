@@ -1,0 +1,1192 @@
+<!doctype html>
+<html lang="fr"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini 009 — Softmax assembleur RDNA 3</title>
+<style>
+:root { color-scheme: dark; font: 16px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 1040px; margin: auto; padding: 2rem 1rem 4rem; }
+h1 { font-size: clamp(2.2rem, 6vw, 3.8rem); line-height: 1.1; }
+h2 { margin-top: 2.5rem; }
+a, summary { color: #91e9cd; }
+.scroll, pre { overflow: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: .5rem .65rem; border-bottom: 1px solid #435872; text-align: left; }
+pre { background: #1c2531; padding: 1rem; border-radius: .5rem; }
+details { margin: 1rem 0; }
+summary { cursor: pointer; }
+button { margin-top: .75rem; }
+figure { margin: 1rem 0; }
+svg { display: block; width: min(100%, 640px); }
+svg rect { fill: #173c36; }
+svg text { fill: #e8eef6; font: 16px system-ui; }
+svg .note { fill: #c7d6e5; font-size: 13px; }
+svg path { stroke: #91e9cd; stroke-width: 2; }
+</style>
+<main><nav><a href="mini-780m.html">Rapport principal</a> · <a href="mini-780m-008.html">Campagne Vulkan</a></nav><h1>Mini 009 · Softmax en assembleur RDNA 3</h1><p>Quatre kernels RDNA 3 écrits à la main pour gfx1103 et chargés via HSA. Chaque work-group calcule une ligne FP32 par softmax stable. Une wave seule garde les logits puis les exponentielles dans ses VGPR. Les variantes à huit waves utilisent 64 octets de LDS pour deux tableaux de huit résultats partiels.</p><p><a href="mini-780m-010.html">Mini 010 · Analyse comparative et harnais déterministe</a></p>
+<h2>Temps par dispatch</h2><div class="scroll"><table><thead><tr><th>Colonnes</th><th>Chemin</th><th>Stratégie</th><th>Médiane (µs)</th><th>Plage des médianes (µs)</th></tr></thead><tbody><tr><td>32</td><td>HSA assembleur</td><td>Une wave32, une valeur par lane</td><td>10.46</td><td>10.42 à 10.54</td></tr><tr><td>32</td><td>Vulkan</td><td>Une wave32, tableau privé</td><td>6.61</td><td>6.61 à 6.61</td></tr><tr><td>256</td><td>HSA assembleur</td><td>Une wave32, huit VGPR de données par lane</td><td>30.86</td><td>30.66 à 30.98</td></tr><tr><td>256</td><td>Vulkan</td><td>Une wave32, tableau privé</td><td>44.04</td><td>43.56 à 86.08</td></tr><tr><td>256</td><td>HSA assembleur</td><td>Huit waves32, huit lectures LDS par fusion</td><td>95.46</td><td>95.38 à 99.27</td></tr><tr><td>256</td><td>HSA assembleur</td><td>Huit waves32, une lecture LDS par lane et fusion en arbre</td><td>82.83</td><td>82.67 à 83.00</td></tr><tr><td>256</td><td>Vulkan</td><td>Huit waves32, stockage de la ligne en LDS</td><td>54.74</td><td>54.74 à 54.86</td></tr></tbody></table></div><p>Radeon 780M de mini. Chaque dispatch traite 1 024 lignes préremplies en mémoire partagée. Cinq passages par variante, en ordre tournant, avec quatre dispatchs de chauffe et dix-sept dispatchs mesurés par passage. Le tableau donne la médiane des cinq médianes. HSA mesure le début et la fin d’exécution du dispatch avec hsa_amd_profiling_get_dispatch_time. Vulkan utilise ses requêtes de timestamps autour du dispatch. Les comparaisons entre variantes HSA partagent le même horodatage. Entre HSA et Vulkan, les frontières du temps mesuré et les allocations diffèrent. Aucune capture RGP pendant la mesure.</p><p>Les 35 passages ont passé la comparaison à la référence FP64. L’erreur absolue maximale sur un élément est de 1,24 × 10⁻⁷ et l’écart maximal de la somme d’une ligne à 1 est de 1,98 × 10⁻⁷.</p><h2>Comparaison</h2><ul><li>À 32 colonnes, le témoin Vulkan est plus rapide dans cette série, à 6,61 µs contre 10,46 µs pour HSA assembleur.</li><li>À 256 colonnes et à une wave32, la variante assembleur termine en 30,86 µs contre 44,04 µs pour le témoin Vulkan, soit un rapport de 1,43×. Le code natif fixe explicitement huit mots de données par lane et déroule les chargements. La série Vulkan comprend un passage à 86,08 µs.</li><li>La fusion LDS en arbre descend à 82,84 µs contre 95,46 µs avec huit lectures de résultats partiels, soit environ 13 % de temps gagné dans le même lanceur HSA. Cette variante utilise une lecture LDS par lane et trois échanges DS dans la wave pour chaque fusion inter-wave.</li><li>Le témoin Vulkan à huit waves termine en 54,74 µs, devant les deux stratégies LDS assembleur. Le Vulkan du témoin fusionne les résultats via une invocation et stocke aussi la ligne en LDS. Les variantes natives ne stockent en LDS que les partiels, puis répètent leur fusion dans chaque wave. Ce résultat compare des stratégies complètes.</li></ul><h2>Sources commentées et reproduction</h2><p>Les listings intégrés sont les sources exactes de la campagne. Les télécharger dans un même dossier, puis lancer HSA_SYSROOT=/chemin/vers/sys/usr bash compare.sh &gt; native-results.csv. Le répertoire HSA contient les paquets Debian extraits libhsa-runtime64-1, libhsa-runtime-dev et libhsakmt1. Le témoin nécessite glslc et les bibliothèques de développement Vulkan.</p><details><summary>softmax-256-256-tree.s</summary><button type="button" data-source="softmax-256-256-tree.s">Télécharger softmax-256-256-tree.s</button><pre><code id="softmax-256-256-tree.s">.text
+.p2align 8
+.globl softmax
+.type softmax,@function
+softmax:
+    // Per row: load two uniform pointers and compute the byte address per lane.
+    <a href="instructions-rdna3.html#isa-s_load_b128">s_load_b128</a> s[4:7], s[0:1], 0
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s3, s2, 10
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v1, 2, v0
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v1, s3, v1
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v22, 31, v0
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v5, v1, s[4:5] offset:0
+    <a href="instructions-rdna3.html#isa-7">s_waitcnt</a> vmcnt(0)
+    // Reduce values held by this lane, then exchange within the wave.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    // Lane zero of each wave publishes its partial; all waves join the barrier.
+    <a href="instructions-rdna3.html#isa-v_lshrrev_b32">v_lshrrev_b32</a> v23, 5, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v22
+    <a href="instructions-rdna3.html#isa-13">s_and_saveexec_b32</a> s8, vcc_lo
+    <a href="instructions-rdna3.html#isa-ds_write_b32">ds_write_b32</a> v23, v2 offset:0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> exec_lo, s8
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-s_barrier">s_barrier</a>
+    // Each octet reads the eight wave partials, then reduces among eight lanes.
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v23, 7, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v2, v23 offset:0
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    // exp(x - max) = exp2((x - max) * log2(e)); keep each numerator in its VGPR.
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v5, v5, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, 0x3fb8aa3b, v5
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v5, v5
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    // Lane zero of each wave publishes its partial; all waves join the barrier.
+    <a href="instructions-rdna3.html#isa-v_lshrrev_b32">v_lshrrev_b32</a> v23, 5, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v22
+    <a href="instructions-rdna3.html#isa-13">s_and_saveexec_b32</a> s8, vcc_lo
+    <a href="instructions-rdna3.html#isa-ds_write_b32">ds_write_b32</a> v23, v2 offset:32
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> exec_lo, s8
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-s_barrier">s_barrier</a>
+    // Each octet reads the eight wave partials, then reduces among eight lanes.
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v23, 7, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v2, v23 offset:32
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    // Normalize and write the row back to shared system memory.
+    <a href="instructions-rdna3.html#isa-v_rcp_f32">v_rcp_f32</a> v2, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, v2, v5
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v5, s[6:7] offset:0
+    <a href="instructions-rdna3.html#isa-8">s_waitcnt_vscnt</a> null, 0
+    <a href="instructions-rdna3.html#isa-9">s_endpgm</a>
+.size softmax, .-softmax
+
+.rodata
+.p2align 6
+.amdhsa_kernel softmax
+    .amdhsa_kernarg_size 16
+    .amdhsa_group_segment_fixed_size 64
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 24
+    .amdhsa_next_free_sgpr 9
+    .amdhsa_wavefront_size32 1
+.end_amdhsa_kernel
+</code></pre></details>
+<details><summary>softmax-256-256.s</summary><button type="button" data-source="softmax-256-256.s">Télécharger softmax-256-256.s</button><pre><code id="softmax-256-256.s">.text
+.p2align 8
+.globl softmax
+.type softmax,@function
+softmax:
+    // Per row: load two uniform pointers and compute the byte address per lane.
+    <a href="instructions-rdna3.html#isa-s_load_b128">s_load_b128</a> s[4:7], s[0:1], 0
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s3, s2, 10
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v1, 2, v0
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v1, s3, v1
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v22, 31, v0
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v5, v1, s[4:5] offset:0
+    <a href="instructions-rdna3.html#isa-7">s_waitcnt</a> vmcnt(0)
+    // Reduce values held by this lane, then exchange within the wave.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    // Lane zero of each wave publishes its partial; all waves join the barrier.
+    <a href="instructions-rdna3.html#isa-v_lshrrev_b32">v_lshrrev_b32</a> v23, 5, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v22
+    <a href="instructions-rdna3.html#isa-13">s_and_saveexec_b32</a> s8, vcc_lo
+    <a href="instructions-rdna3.html#isa-ds_write_b32">ds_write_b32</a> v23, v2 offset:0
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> exec_lo, s8
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-s_barrier">s_barrier</a>
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v23, 0
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v14, v23 offset:0
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v15, v23 offset:4
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v16, v23 offset:8
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v17, v23 offset:12
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v18, v23 offset:16
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v19, v23 offset:20
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v20, v23 offset:24
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v21, v23 offset:28
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v14
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v15
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v16
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v17
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v18
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v19
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v20
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v21
+    // exp(x - max) = exp2((x - max) * log2(e)); keep each numerator in its VGPR.
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v5, v5, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, 0x3fb8aa3b, v5
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v5, v5
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v22
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    // Lane zero of each wave publishes its partial; all waves join the barrier.
+    <a href="instructions-rdna3.html#isa-v_lshrrev_b32">v_lshrrev_b32</a> v23, 5, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v23, 2, v23
+    <a href="instructions-rdna3.html#isa-v_cmp_eq_u32_e32">v_cmp_eq_u32_e32</a> vcc_lo, 0, v22
+    <a href="instructions-rdna3.html#isa-13">s_and_saveexec_b32</a> s8, vcc_lo
+    <a href="instructions-rdna3.html#isa-ds_write_b32">ds_write_b32</a> v23, v2 offset:32
+    <a href="instructions-rdna3.html#isa-11">s_mov_b32</a> exec_lo, s8
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-s_barrier">s_barrier</a>
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v23, 0
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v14, v23 offset:32
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v15, v23 offset:36
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v16, v23 offset:40
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v17, v23 offset:44
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v18, v23 offset:48
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v19, v23 offset:52
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v20, v23 offset:56
+    <a href="instructions-rdna3.html#isa-ds_read_b32">ds_read_b32</a> v21, v23 offset:60
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v14
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v15
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v16
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v17
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v18
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v19
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v20
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v21
+    // Normalize and write the row back to shared system memory.
+    <a href="instructions-rdna3.html#isa-v_rcp_f32">v_rcp_f32</a> v2, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, v2, v5
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v5, s[6:7] offset:0
+    <a href="instructions-rdna3.html#isa-8">s_waitcnt_vscnt</a> null, 0
+    <a href="instructions-rdna3.html#isa-9">s_endpgm</a>
+.size softmax, .-softmax
+
+.rodata
+.p2align 6
+.amdhsa_kernel softmax
+    .amdhsa_kernarg_size 16
+    .amdhsa_group_segment_fixed_size 64
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 24
+    .amdhsa_next_free_sgpr 9
+    .amdhsa_wavefront_size32 1
+.end_amdhsa_kernel
+</code></pre></details>
+<details><summary>softmax-256-32.s</summary><button type="button" data-source="softmax-256-32.s">Télécharger softmax-256-32.s</button><pre><code id="softmax-256-32.s">.text
+.p2align 8
+.globl softmax
+.type softmax,@function
+softmax:
+    // Per row: load two uniform pointers and compute the byte address per lane.
+    <a href="instructions-rdna3.html#isa-s_load_b128">s_load_b128</a> s[4:7], s[0:1], 0
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s3, s2, 10
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v1, 2, v0
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v1, s3, v1
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v0, 31, v0
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v5, v1, s[4:5] offset:0
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v6, v1, s[4:5] offset:128
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v7, v1, s[4:5] offset:256
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v8, v1, s[4:5] offset:384
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v9, v1, s[4:5] offset:512
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v10, v1, s[4:5] offset:640
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v11, v1, s[4:5] offset:768
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v12, v1, s[4:5] offset:896
+    <a href="instructions-rdna3.html#isa-7">s_waitcnt</a> vmcnt(0)
+    // Reduce values held by this lane, then exchange within the wave.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v6
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v7
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v8
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v9
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v10
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v11
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v12
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    // exp(x - max) = exp2((x - max) * log2(e)); keep each numerator in its VGPR.
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v5, v5, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, 0x3fb8aa3b, v5
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v5, v5
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v6, v6, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v6, 0x3fb8aa3b, v6
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v6, v6
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v7, v7, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v7, 0x3fb8aa3b, v7
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v7, v7
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v8, v8, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v8, 0x3fb8aa3b, v8
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v8, v8
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v9, v9, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v9, 0x3fb8aa3b, v9
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v9, v9
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v10, v10, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v10, 0x3fb8aa3b, v10
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v10, v10
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v11, v11, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v11, 0x3fb8aa3b, v11
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v11, v11
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v12, v12, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v12, 0x3fb8aa3b, v12
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v12, v12
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v6
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v7
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v8
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v9
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v10
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v11
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v12
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    // Normalize and write the row back to shared system memory.
+    <a href="instructions-rdna3.html#isa-v_rcp_f32">v_rcp_f32</a> v2, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, v2, v5
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v5, s[6:7] offset:0
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v6, v2, v6
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v6, s[6:7] offset:128
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v7, v2, v7
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v7, s[6:7] offset:256
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v8, v2, v8
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v8, s[6:7] offset:384
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v9, v2, v9
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v9, s[6:7] offset:512
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v10, v2, v10
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v10, s[6:7] offset:640
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v11, v2, v11
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v11, s[6:7] offset:768
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v12, v2, v12
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v12, s[6:7] offset:896
+    <a href="instructions-rdna3.html#isa-8">s_waitcnt_vscnt</a> null, 0
+    <a href="instructions-rdna3.html#isa-9">s_endpgm</a>
+.size softmax, .-softmax
+
+.rodata
+.p2align 6
+.amdhsa_kernel softmax
+    .amdhsa_kernarg_size 16
+    .amdhsa_group_segment_fixed_size 0
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 13
+    .amdhsa_next_free_sgpr 8
+    .amdhsa_wavefront_size32 1
+.end_amdhsa_kernel
+</code></pre></details>
+<details><summary>softmax-32-32.s</summary><button type="button" data-source="softmax-32-32.s">Télécharger softmax-32-32.s</button><pre><code id="softmax-32-32.s">.text
+.p2align 8
+.globl softmax
+.type softmax,@function
+softmax:
+    // Per row: load two uniform pointers and compute the byte address per lane.
+    <a href="instructions-rdna3.html#isa-s_load_b128">s_load_b128</a> s[4:7], s[0:1], 0
+    <a href="instructions-rdna3.html#isa-s_lshl_b32">s_lshl_b32</a> s3, s2, 7
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v1, 2, v0
+    <a href="instructions-rdna3.html#isa-v_add_u32">v_add_u32</a> v1, s3, v1
+    <a href="instructions-rdna3.html#isa-v_and_b32">v_and_b32</a> v0, 31, v0
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-global_load_b32">global_load_b32</a> v5, v1, s[4:5] offset:0
+    <a href="instructions-rdna3.html#isa-7">s_waitcnt</a> vmcnt(0)
+    // Reduce values held by this lane, then exchange within the wave.
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_max_f32">v_max_f32</a> v2, v2, v4
+    // exp(x - max) = exp2((x - max) * log2(e)); keep each numerator in its VGPR.
+    <a href="instructions-rdna3.html#isa-v_sub_f32">v_sub_f32</a> v5, v5, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, 0x3fb8aa3b, v5
+    <a href="instructions-rdna3.html#isa-v_exp_f32">v_exp_f32</a> v5, v5
+    <a href="instructions-rdna3.html#isa-5">v_mov_b32</a> v2, v5
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 16, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 8, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 4, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 2, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    <a href="instructions-rdna3.html#isa-v_xor_b32">v_xor_b32</a> v3, 1, v0
+    <a href="instructions-rdna3.html#isa-lshlrev">v_lshlrev_b32</a> v3, 2, v3
+    <a href="instructions-rdna3.html#isa-ds_bpermute_b32">ds_bpermute_b32</a> v4, v3, v2
+    <a href="instructions-rdna3.html#isa-2">s_waitcnt</a> lgkmcnt(0)
+    <a href="instructions-rdna3.html#isa-v_add_f32">v_add_f32</a> v2, v2, v4
+    // Normalize and write the row back to shared system memory.
+    <a href="instructions-rdna3.html#isa-v_rcp_f32">v_rcp_f32</a> v2, v2
+    <a href="instructions-rdna3.html#isa-v_mul_f32">v_mul_f32</a> v5, v2, v5
+    <a href="instructions-rdna3.html#isa-6">global_store_b32</a> v1, v5, s[6:7] offset:0
+    <a href="instructions-rdna3.html#isa-8">s_waitcnt_vscnt</a> null, 0
+    <a href="instructions-rdna3.html#isa-9">s_endpgm</a>
+.size softmax, .-softmax
+
+.rodata
+.p2align 6
+.amdhsa_kernel softmax
+    .amdhsa_kernarg_size 16
+    .amdhsa_group_segment_fixed_size 0
+    .amdhsa_user_sgpr_kernarg_segment_ptr 1
+    .amdhsa_system_sgpr_workgroup_id_x 1
+    .amdhsa_system_vgpr_workitem_id 0
+    .amdhsa_next_free_vgpr 6
+    .amdhsa_next_free_sgpr 8
+    .amdhsa_wavefront_size32 1
+.end_amdhsa_kernel
+</code></pre></details>
+<details><summary>measure-hsa.c</summary><button type="button" data-source="measure-hsa.c">Télécharger measure-hsa.c</button><pre><code id="measure-hsa.c">#include &lt;hsa/hsa.h&gt;
+#include &lt;hsa/hsa_ext_amd.h&gt;
+#include &lt;math.h&gt;
+#include &lt;inttypes.h&gt;
+#include &lt;string.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+
+// Affiche l’appel HSA en échec et le diagnostic du runtime.
+#define CHECK(call) do { \
+    hsa_status_t status = (call); \
+    if (status != HSA_STATUS_SUCCESS) { \
+        const char *description = &quot;unknown error&quot;; \
+        hsa_status_string(status, &amp;description); \
+        fprintf(stderr, &quot;%s: %s\n&quot;, #call, description); \
+        exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+// Le statut INFO_BREAK arrête l’itération au premier agent GPU.
+static hsa_status_t find_gpu(hsa_agent_t agent, void *result)
+{
+    hsa_device_type_t type;
+    CHECK(hsa_agent_get_info(agent, HSA_AGENT_INFO_DEVICE, &amp;type));
+    if (type != HSA_DEVICE_TYPE_GPU)
+        return HSA_STATUS_SUCCESS;
+    *(hsa_agent_t *)result = agent;
+    return HSA_STATUS_INFO_BREAK;
+}
+
+// Cherche une région globale que HSA autorise pour les arguments du kernel.
+static hsa_status_t find_kernarg(hsa_region_t region, void *result)
+{
+    hsa_region_segment_t segment;
+    uint32_t flags;
+    CHECK(hsa_region_get_info(region, HSA_REGION_INFO_SEGMENT, &amp;segment));
+    if (segment != HSA_REGION_SEGMENT_GLOBAL)
+        return HSA_STATUS_SUCCESS;
+    CHECK(hsa_region_get_info(region, HSA_REGION_INFO_GLOBAL_FLAGS, &amp;flags));
+    if (!(flags &amp; HSA_REGION_GLOBAL_FLAG_KERNARG))
+        return HSA_STATUS_SUCCESS;
+    *(hsa_region_t *)result = region;
+    return HSA_STATUS_INFO_BREAK;
+}
+
+enum { rows = 1024, samples = 17, warmup = 4 };
+
+struct arguments {
+    uint64_t input, output;
+};
+
+static int compare(const void *pa, const void *pb)
+{
+    double a = *(const double *)pa, b = *(const double *)pb;
+    return (a &gt; b) - (a &lt; b);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 3 &amp;&amp; argc != 4)
+        return EXIT_FAILURE;
+    unsigned n = strtoul(argv[1], NULL, 10);
+    unsigned width = strtoul(argv[2], NULL, 10);
+    if (!((n == 32 &amp;&amp; width == 32) || (n == 256 &amp;&amp; (width == 32 || width == 256))))
+        return EXIT_FAILURE;
+
+    CHECK(hsa_init());
+    hsa_agent_t gpu = {0};
+    hsa_region_t region = {0};
+    if (hsa_iterate_agents(find_gpu, &amp;gpu) != HSA_STATUS_INFO_BREAK ||
+        hsa_agent_iterate_regions(gpu, find_kernarg, &amp;region) != HSA_STATUS_INFO_BREAK) {
+        fputs(&quot;GPU or kernarg region unavailable\n&quot;, stderr);
+        return EXIT_FAILURE;
+    }
+
+    char name[64];
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_NAME, name));
+    fprintf(stderr, &quot;GPU: %s\n&quot;, name);
+    if (strcmp(name, &quot;gfx1103&quot;) != 0)
+        return EXIT_FAILURE;
+
+    // Charge et fige le binaire AMDGPU pour obtenir le descripteur du kernel.
+    char filename[64];
+    snprintf(filename, sizeof(filename), &quot;softmax-%u-%u%s.hsaco&quot;, n, width,
+             argc == 4 ? &quot;-tree&quot; : &quot;&quot;);
+    FILE *object = fopen(filename, &quot;rb&quot;);
+    if (!object) {
+        perror(filename);
+        return EXIT_FAILURE;
+    }
+    hsa_code_object_reader_t reader;
+    hsa_executable_t executable;
+    hsa_executable_symbol_t symbol;
+    hsa_profile_t profile;
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_PROFILE, &amp;profile));
+    CHECK(hsa_code_object_reader_create_from_file(fileno(object), &amp;reader));
+    CHECK(hsa_executable_create_alt(profile, HSA_DEFAULT_FLOAT_ROUNDING_MODE_DEFAULT,
+                                    NULL, &amp;executable));
+    CHECK(hsa_executable_load_agent_code_object(executable, gpu, reader, NULL, NULL));
+    CHECK(hsa_executable_freeze(executable, NULL));
+    CHECK(hsa_executable_get_symbol_by_name(executable, &quot;softmax.kd&quot;, &amp;gpu, &amp;symbol));
+
+    // Récupère l’adresse du descripteur et initialise la sortie à zéro.
+    uint64_t kernel;
+    CHECK(hsa_executable_symbol_get_info(symbol, HSA_EXECUTABLE_SYMBOL_INFO_KERNEL_OBJECT, &amp;kernel));
+    void *allocation;
+    CHECK(hsa_memory_allocate(region, sizeof(struct arguments), &amp;allocation));
+    struct arguments *args = allocation;
+    void *buffers;
+    CHECK(hsa_memory_allocate(region, 2 * rows * n * sizeof(float), &amp;buffers));
+    float *input = buffers;
+    float *output = input + rows * n;
+    args-&gt;input = (uintptr_t)input;
+    args-&gt;output = (uintptr_t)output;
+    // Finite rows with repeated, shifted and wide-range logits.
+    for (uint32_t row = 0; row &lt; rows; ++row)
+        for (uint32_t col = 0; col &lt; n; ++col) {
+            uint32_t hash = (row * n + col + 1u) * UINT32_C(2654435761);
+            input[row * n + col] = row % 7 == 0 ? 80.0f :
+                ((float)(hash &gt;&gt; 16) / 65535.0f - 0.5f) * (row % 3 == 0 ? 180.0f : 20.0f)
+                + (row % 2 == 0 ? 90.0f : -90.0f);
+            output[row * n + col] = NAN;
+        }
+
+    // Crée une file HSA à producteur unique et un signal de fin initialisé à 1.
+    uint32_t queue_size;
+    CHECK(hsa_agent_get_info(gpu, HSA_AGENT_INFO_QUEUE_MIN_SIZE, &amp;queue_size));
+    hsa_queue_t *queue;
+    CHECK(hsa_queue_create(gpu, queue_size, HSA_QUEUE_TYPE_SINGLE, NULL, NULL, 0, 0, &amp;queue));
+    hsa_signal_t complete;
+    CHECK(hsa_signal_create(1, 0, NULL, &amp;complete));
+
+    CHECK(hsa_amd_profiling_set_profiler_enabled(queue, 1));
+    uint64_t frequency;
+    CHECK(hsa_system_get_info(HSA_SYSTEM_INFO_TIMESTAMP_FREQUENCY, &amp;frequency));
+    double times[samples];
+    uint16_t header = (HSA_PACKET_TYPE_KERNEL_DISPATCH &lt;&lt; HSA_PACKET_HEADER_TYPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCACQUIRE_FENCE_SCOPE) |
+                      (HSA_FENCE_SCOPE_SYSTEM &lt;&lt; HSA_PACKET_HEADER_SCRELEASE_FENCE_SCOPE);
+    for (unsigned trial = 0; trial &lt; warmup + samples; ++trial) {
+        hsa_signal_store_relaxed(complete, 1);
+        // One dispatch at a time; timestamp sums exclude host-side waits and submission.
+        uint64_t index = hsa_queue_add_write_index_relaxed(queue, 1);
+        hsa_kernel_dispatch_packet_t *packet = queue-&gt;base_address;
+        packet += index &amp; (queue-&gt;size - 1);
+        packet-&gt;setup = 1 &lt;&lt; HSA_KERNEL_DISPATCH_PACKET_SETUP_DIMENSIONS;
+        packet-&gt;workgroup_size_x = width;
+        packet-&gt;grid_size_x = rows * width;
+        packet-&gt;workgroup_size_y = packet-&gt;workgroup_size_z = 1;
+        packet-&gt;grid_size_y = packet-&gt;grid_size_z = 1;
+        packet-&gt;private_segment_size = 0;
+        packet-&gt;group_segment_size = width == 256 ? 64 : 0;
+        packet-&gt;kernel_object = kernel;
+        packet-&gt;kernarg_address = args;
+        packet-&gt;completion_signal = complete;
+        __atomic_store_n(&amp;packet-&gt;header, header, __ATOMIC_RELEASE);
+        hsa_signal_store_relaxed(queue-&gt;doorbell_signal, index);
+        if (hsa_signal_wait_scacquire(complete, HSA_SIGNAL_CONDITION_EQ, 0,
+                                      5 * frequency, HSA_WAIT_STATE_BLOCKED) != 0) {
+            fputs(&quot;GPU dispatch timed out\n&quot;, stderr);
+            return EXIT_FAILURE;
+        }
+        hsa_amd_profiling_dispatch_time_t time;
+        CHECK(hsa_amd_profiling_get_dispatch_time(gpu, complete, &amp;time));
+        if (trial &gt;= warmup) {
+            if (time.end &lt;= time.start)
+                return EXIT_FAILURE;
+            times[trial - warmup] = (time.end - time.start) * 1e6 / frequency;
+        }
+    }
+    qsort(times, samples, sizeof(times[0]), compare);
+
+    // Independent stable FP64 reference and normalization check for every row.
+    double worst = 0, worst_sum = 0;
+    unsigned errors = 0;
+    for (unsigned row = 0; row &lt; rows; ++row) {
+        const float *row_input = input + row*n;
+        const float *out = output + row*n;
+        double max = -INFINITY, sum = 0, out_sum = 0;
+        for (unsigned i = 0; i &lt; n; ++i)
+            max = fmax(max, row_input[i]);
+        for (unsigned i = 0; i &lt; n; ++i)
+            sum += exp(row_input[i] - max);
+        for (unsigned i = 0; i &lt; n; ++i) {
+            double reference = exp(row_input[i] - max) / sum;
+            double error = fabs(out[i] - reference);
+            worst = fmax(worst, error);
+            out_sum += out[i];
+            errors += !isfinite(out[i]) || out[i] &lt; 0 || error &gt; 2e-6;
+        }
+        worst_sum = fmax(worst_sum, fabs(out_sum - 1.0));
+        errors += !isfinite(out_sum) || fabs(out_sum - 1.0) &gt; 5e-6;
+    }
+    printf(&quot;%u,%u,%.3f,%.3f,%.3f,%.3g,%.3g,%u\n&quot;, n, width, times[0],
+           times[samples/2], times[samples-1], worst, worst_sum, errors);
+    CHECK(hsa_queue_destroy(queue));
+    CHECK(hsa_signal_destroy(complete));
+    CHECK(hsa_memory_free(buffers));
+    CHECK(hsa_memory_free(args));
+    CHECK(hsa_executable_destroy(executable));
+    CHECK(hsa_code_object_reader_destroy(reader));
+    fclose(object);
+    CHECK(hsa_shut_down());
+    return errors == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+</code></pre></details>
+<details><summary>softmax.comp</summary><button type="button" data-source="softmax.comp">Télécharger softmax.comp</button><pre><code id="softmax.comp">#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = WIDTH) in;
+layout(set = 0, binding = 0) readonly buffer Input { float x[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint n; };
+#if WIDTH &gt; SUBGROUP
+shared float partial[WIDTH / SUBGROUP];
+shared float combined;
+#endif
+#if STRATEGY == 2
+shared float staged[CAPACITY];
+#endif
+
+// The pipeline fixes the subgroup width. Wider workgroups merge partials in LDS.
+float row_max(float value)
+{
+    float result = subgroupMax(value);
+#if WIDTH &gt; SUBGROUP
+    if (subgroupElect())
+        partial[gl_SubgroupID] = result;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        for (uint w = 1; w &lt; WIDTH / SUBGROUP; ++w)
+            result = max(result, partial[w]);
+        combined = result;
+    }
+    barrier();
+    result = combined;
+    barrier(); // All waves must read combined before reuse by the sum.
+#endif
+    return result;
+}
+
+float row_sum(float value)
+{
+    float result = subgroupAdd(value);
+#if WIDTH &gt; SUBGROUP
+    if (subgroupElect())
+        partial[gl_SubgroupID] = result;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        for (uint w = 1; w &lt; WIDTH / SUBGROUP; ++w)
+            result += partial[w];
+        combined = result;
+    }
+    barrier();
+    result = combined;
+#endif
+    return result;
+}
+
+void main()
+{
+    uint lane = gl_LocalInvocationIndex;
+    uint base = gl_WorkGroupID.x * n;
+    float maximum = uintBitsToFloat(0xff800000u);
+#if STRATEGY == 1
+    // Fixed slots per invocation. Inspect ISA before assuming VGPR residency.
+    float held[(CAPACITY + WIDTH - 1) / WIDTH];
+#endif
+    for (uint i = lane; i &lt; n; i += WIDTH) {
+        float value = x[base + i];
+        maximum = max(maximum, value);
+#if STRATEGY == 1
+        held[i / WIDTH] = value;
+#elif STRATEGY == 2
+        staged[i] = value;
+#endif
+    }
+    maximum = row_max(maximum);
+    float sum = 0.0;
+    for (uint i = lane; i &lt; n; i += WIDTH) {
+#if STRATEGY == 1
+        float numerator = exp(held[i / WIDTH] - maximum);
+        held[i / WIDTH] = numerator;
+#elif STRATEGY == 2
+        float numerator = exp(staged[i] - maximum);
+        staged[i] = numerator;
+#else
+        float numerator = exp(x[base + i] - maximum);
+#endif
+        sum += numerator;
+    }
+    float inverse = 1.0 / row_sum(sum);
+    for (uint i = lane; i &lt; n; i += WIDTH) {
+#if STRATEGY == 1
+        float numerator = held[i / WIDTH];
+#elif STRATEGY == 2
+        float numerator = staged[i];
+#else
+        float numerator = exp(x[base + i] - maximum);
+#endif
+        y[base + i] = numerator * inverse;
+    }
+}
+</code></pre></details>
+<details><summary>vulkan-measure.c</summary><button type="button" data-source="vulkan-measure.c">Télécharger vulkan-measure.c</button><pre><code id="vulkan-measure.c">#include &lt;vulkan/vulkan.h&gt;
+#include &lt;math.h&gt;
+#include &lt;stdint.h&gt;
+#include &lt;stdio.h&gt;
+#include &lt;stdlib.h&gt;
+#include &lt;string.h&gt;
+
+#define CHECK(expr) do { VkResult r = (expr); if (r != VK_SUCCESS) { \
+    fprintf(stderr, &quot;%s -&gt; %d\n&quot;, #expr, r); exit(1); } } while (0)
+
+enum { rows = 1024, samples = 17, warmup = 4 };
+
+static int compare(const void *pa, const void *pb)
+{
+    double a = *(const double *)pa, b = *(const double *)pb;
+    return (a &gt; b) - (a &lt; b);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        fprintf(stderr, &quot;usage: %s columns shader.spv wave\n&quot;, argv[0]);
+        return 1;
+    }
+    uint32_t n = strtoul(argv[1], NULL, 10);
+    uint32_t wave = strtoul(argv[3], NULL, 10);
+    if (!n || n &gt; 4096 || (wave != 32 &amp;&amp; wave != 64))
+        return 1;
+    VkDeviceSize bytes = (VkDeviceSize)n * rows * sizeof(float);
+    VkApplicationInfo app = {.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion=VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ici = {.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo=&amp;app};
+    VkInstance inst;
+    CHECK(vkCreateInstance(&amp;ici, NULL, &amp;inst));
+    uint32_t count = 0;
+    CHECK(vkEnumeratePhysicalDevices(inst, &amp;count, NULL));
+    VkPhysicalDevice *physical = calloc(count, sizeof(*physical));
+    CHECK(vkEnumeratePhysicalDevices(inst, &amp;count, physical));
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props;
+    for (uint32_t i = 0; i &lt; count; ++i) {
+        vkGetPhysicalDeviceProperties(physical[i], &amp;props);
+        if (props.vendorID == 0x1002 &amp;&amp; props.deviceID == 0x15bf) {
+            gpu = physical[i];
+            break;
+        }
+    }
+    free(physical);
+    if (!gpu) {
+        fputs(&quot;Radeon 780M 1002:15bf unavailable\n&quot;, stderr);
+        return 1;
+    }
+    uint32_t ext_count = 0;
+    CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &amp;ext_count, NULL));
+    VkExtensionProperties *extensions = calloc(ext_count, sizeof(*extensions));
+    CHECK(vkEnumerateDeviceExtensionProperties(gpu, NULL, &amp;ext_count, extensions));
+    int perf_query = 0;
+    for (uint32_t i = 0; i &lt; ext_count; ++i)
+        perf_query |= strcmp(extensions[i].extensionName, VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME) == 0;
+    free(extensions);
+
+    VkPhysicalDeviceSubgroupSizeControlProperties widths = {
+        .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2 = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext=&amp;widths};
+    vkGetPhysicalDeviceProperties2(gpu, &amp;p2);
+    VkPhysicalDeviceSubgroupSizeControlFeatures subgroup = {
+        .sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
+    VkPhysicalDeviceFeatures2 f2 = {.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext=&amp;subgroup};
+    vkGetPhysicalDeviceFeatures2(gpu, &amp;f2);
+    if (!subgroup.subgroupSizeControl || !subgroup.computeFullSubgroups ||
+        widths.minSubgroupSize &gt; wave || widths.maxSubgroupSize &lt; wave ||
+        !(widths.requiredSubgroupSizeStages &amp; VK_SHADER_STAGE_COMPUTE_BIT))
+        return 1;
+
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &amp;count, NULL);
+    VkQueueFamilyProperties *families = calloc(count, sizeof(*families));
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &amp;count, families);
+    uint32_t family = 0;
+    while (family &lt; count &amp;&amp; (!(families[family].queueFlags &amp; VK_QUEUE_COMPUTE_BIT) ||
+                              !families[family].timestampValidBits))
+        ++family;
+    if (family == count)
+        return 1;
+    uint32_t bits = families[family].timestampValidBits;
+    free(families);
+    fprintf(stderr, &quot;%s | timestamp %.3f ns / %u bits | VK_KHR_performance_query=%d\n&quot;,
+            props.deviceName, props.limits.timestampPeriod, bits, perf_query);
+    float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci = {.sType=VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex=family, .queueCount=1, .pQueuePriorities=&amp;priority};
+    VkDeviceCreateInfo dci = {.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .pNext=&amp;subgroup, .queueCreateInfoCount=1, .pQueueCreateInfos=&amp;qci};
+    VkDevice device;
+    CHECK(vkCreateDevice(gpu, &amp;dci, NULL, &amp;device));
+    VkQueue queue;
+    vkGetDeviceQueue(device, family, 0, &amp;queue);
+
+    VkBuffer buffers[2];
+    VkDeviceMemory memory[2];
+    float *mapped[2];
+    VkDescriptorBufferInfo buffers_info[2];
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &amp;mp);
+    for (unsigned i = 0; i &lt; 2; ++i) {
+        VkBufferCreateInfo bci = {.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size=bytes, .usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+        CHECK(vkCreateBuffer(device, &amp;bci, NULL, &amp;buffers[i]));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(device, buffers[i], &amp;req);
+        VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        uint32_t type = 0;
+        while (type &lt; mp.memoryTypeCount &amp;&amp; (!(req.memoryTypeBits &amp; (1u &lt;&lt; type)) ||
+               (mp.memoryTypes[type].propertyFlags &amp; want) != want))
+            ++type;
+        if (type == mp.memoryTypeCount)
+            return 1;
+        VkMemoryAllocateInfo mai = {.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize=req.size, .memoryTypeIndex=type};
+        CHECK(vkAllocateMemory(device, &amp;mai, NULL, &amp;memory[i]));
+        CHECK(vkBindBufferMemory(device, buffers[i], memory[i], 0));
+        void *ptr;
+        CHECK(vkMapMemory(device, memory[i], 0, bytes, 0, &amp;ptr));
+        mapped[i] = ptr;
+        buffers_info[i] = (VkDescriptorBufferInfo){buffers[i], 0, bytes};
+    }
+    // Finite rows with repeated, shifted and wide-range logits.
+    for (uint32_t row = 0; row &lt; rows; ++row)
+        for (uint32_t col = 0; col &lt; n; ++col) {
+            uint32_t hash = (row * n + col + 1u) * UINT32_C(2654435761);
+            mapped[0][row * n + col] = row % 7 == 0 ? 80.0f :
+                ((float)(hash &gt;&gt; 16) / 65535.0f - 0.5f) * (row % 3 == 0 ? 180.0f : 20.0f)
+                + (row % 2 == 0 ? 90.0f : -90.0f);
+            mapped[1][row * n + col] = NAN;
+        }
+
+    VkDescriptorSetLayoutBinding bindings[2];
+    for (unsigned i = 0; i &lt; 2; ++i)
+        bindings[i] = (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
+    VkDescriptorSetLayoutCreateInfo dlci = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount=2, .pBindings=bindings};
+    VkDescriptorSetLayout layout;
+    CHECK(vkCreateDescriptorSetLayout(device, &amp;dlci, NULL, &amp;layout));
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
+    VkDescriptorPoolCreateInfo dpci = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets=1, .poolSizeCount=1, .pPoolSizes=&amp;ps};
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(device, &amp;dpci, NULL, &amp;pool));
+    VkDescriptorSetAllocateInfo dsai = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool=pool, .descriptorSetCount=1, .pSetLayouts=&amp;layout};
+    VkDescriptorSet ds;
+    CHECK(vkAllocateDescriptorSets(device, &amp;dsai, &amp;ds));
+    VkWriteDescriptorSet writes[2];
+    for (unsigned i = 0; i &lt; 2; ++i)
+        writes[i] = (VkWriteDescriptorSet){.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet=ds, .dstBinding=i, .descriptorCount=1,
+            .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo=&amp;buffers_info[i]};
+    vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+
+    VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(n)};
+    VkPipelineLayoutCreateInfo plci = {.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount=1, .pSetLayouts=&amp;layout, .pushConstantRangeCount=1, .pPushConstantRanges=&amp;range};
+    VkPipelineLayout pl;
+    CHECK(vkCreatePipelineLayout(device, &amp;plci, NULL, &amp;pl));
+    FILE *f = fopen(argv[2], &quot;rb&quot;);
+    if (!f || fseek(f, 0, SEEK_END))
+        return 1;
+    long size = ftell(f);
+    if (size &lt;= 0 || size % 4 || fseek(f, 0, SEEK_SET))
+        return 1;
+    uint32_t *code = malloc((size_t)size);
+    if (!code || fread(code, 1, (size_t)size, f) != (size_t)size)
+        return 1;
+    fclose(f);
+    VkShaderModuleCreateInfo smci = {.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize=(size_t)size, .pCode=code};
+    VkShaderModule module;
+    CHECK(vkCreateShaderModule(device, &amp;smci, NULL, &amp;module));
+    free(code);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_width = {
+        .sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize=wave};
+    VkComputePipelineCreateInfo cpci = {.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .layout=pl, .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .pNext=&amp;subgroup_width, .flags=VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
+        .stage=VK_SHADER_STAGE_COMPUTE_BIT, .module=module, .pName=&quot;main&quot;}};
+    VkPipeline pipeline;
+    CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &amp;cpci, NULL, &amp;pipeline));
+
+    VkQueryPoolCreateInfo qpci = {.sType=VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        .queryType=VK_QUERY_TYPE_TIMESTAMP, .queryCount=2 * (samples + warmup)};
+    VkQueryPool queries;
+    CHECK(vkCreateQueryPool(device, &amp;qpci, NULL, &amp;queries));
+    VkCommandPoolCreateInfo pci = {.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex=family};
+    VkCommandPool commands;
+    CHECK(vkCreateCommandPool(device, &amp;pci, NULL, &amp;commands));
+    VkCommandBufferAllocateInfo cbai = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool=commands, .level=VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount=1};
+    VkCommandBuffer cmd;
+    CHECK(vkAllocateCommandBuffers(device, &amp;cbai, &amp;cmd));
+    VkCommandBufferBeginInfo begin = {.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    CHECK(vkBeginCommandBuffer(cmd, &amp;begin));
+    vkCmdResetQueryPool(cmd, queries, 0, qpci.queryCount);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &amp;ds, 0, NULL);
+    vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(n), &amp;n);
+    VkMemoryBarrier order = {.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT};
+    for (uint32_t i = 0; i &lt; samples + warmup; ++i) {
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 2*i);
+        vkCmdDispatch(cmd, rows, 1, 1);
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 2*i+1);
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &amp;order, 0, NULL, 0, NULL);
+    }
+    order.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &amp;order, 0, NULL, 0, NULL);
+    CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo submit = {.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount=1, .pCommandBuffers=&amp;cmd};
+    CHECK(vkQueueSubmit(queue, 1, &amp;submit, VK_NULL_HANDLE));
+    CHECK(vkQueueWaitIdle(queue));
+    uint64_t ticks[2 * (samples + warmup)];
+    CHECK(vkGetQueryPoolResults(device, queries, 0, qpci.queryCount, sizeof(ticks), ticks,
+        sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+    double times[samples];
+    uint64_t mask = UINT64_MAX &gt;&gt; (64 - bits);
+    for (unsigned i = 0; i &lt; samples; ++i) {
+        unsigned q = 2 * (i + warmup);
+        times[i] = ((ticks[q+1] - ticks[q]) &amp; mask) * props.limits.timestampPeriod / 1000.0;
+    }
+    qsort(times, samples, sizeof(times[0]), compare);
+
+    // Independent stable FP64 reference and normalization check for every row.
+    double worst = 0, worst_sum = 0;
+    unsigned errors = 0;
+    for (unsigned row = 0; row &lt; rows; ++row) {
+        const float *input = mapped[0] + row*n;
+        const float *out = mapped[1] + row*n;
+        double max = -INFINITY, sum = 0, out_sum = 0;
+        for (unsigned i = 0; i &lt; n; ++i)
+            max = fmax(max, input[i]);
+        for (unsigned i = 0; i &lt; n; ++i)
+            sum += exp(input[i] - max);
+        for (unsigned i = 0; i &lt; n; ++i) {
+            double reference = exp(input[i] - max) / sum;
+            double error = fabs(out[i] - reference);
+            worst = fmax(worst, error);
+            out_sum += out[i];
+            errors += !isfinite(out[i]) || out[i] &lt; 0 || error &gt; 2e-6;
+        }
+        worst_sum = fmax(worst_sum, fabs(out_sum - 1.0));
+        errors += !isfinite(out_sum) || fabs(out_sum - 1.0) &gt; 5e-6;
+    }
+    printf(&quot;%u,%s,%.3f,%.3f,%.3f,%.3g,%.3g,%u\n&quot;, n, argv[2], times[0],
+           times[samples/2], times[samples-1], worst, worst_sum, errors);
+
+    vkDestroyCommandPool(device, commands, NULL);
+    vkDestroyQueryPool(device, queries, NULL);
+    vkDestroyPipeline(device, pipeline, NULL);
+    vkDestroyShaderModule(device, module, NULL);
+    vkDestroyPipelineLayout(device, pl, NULL);
+    vkDestroyDescriptorPool(device, pool, NULL);
+    vkDestroyDescriptorSetLayout(device, layout, NULL);
+    for (unsigned i = 0; i &lt; 2; ++i) {
+        vkUnmapMemory(device, memory[i]);
+        vkDestroyBuffer(device, buffers[i], NULL);
+        vkFreeMemory(device, memory[i], NULL);
+    }
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(inst, NULL);
+    return errors != 0;
+}
+</code></pre></details>
+<details><summary>compare.sh</summary><button type="button" data-source="compare.sh">Télécharger compare.sh</button><pre><code id="compare.sh">#!/usr/bin/env bash
+set -euo pipefail
+
+root=${HSA_SYSROOT:-/tmp/rdna3-softmax-rgp/sys/usr}
+lib=&quot;$root/lib/x86_64-linux-gnu&quot;
+export LD_LIBRARY_PATH=&quot;$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}&quot;
+for f in softmax-*.s; do
+    clang -target amdgcn-amd-amdhsa -mcpu=gfx1103 -c &quot;$f&quot; -o &quot;${f%.s}.o&quot;
+    ld.lld -shared &quot;${f%.s}.o&quot; -o &quot;${f%.s}.hsaco&quot;
+done
+cc -O2 -Wall -Wextra -Werror -I &quot;$root/include&quot; measure-hsa.c -L &quot;$lib&quot; \
+    -Wl,-rpath-link,&quot;$lib&quot; -lhsa-runtime64 -lm -o measure-hsa
+cc -O2 -Wall -Wextra -Werror vulkan-measure.c -lvulkan -lm -o measure-vk
+for n in 32 256; do
+    glslc -O --target-env=vulkan1.3 -DWIDTH=32 -DSUBGROUP=32 -DSTRATEGY=1 \
+        -DCAPACITY=&quot;$n&quot; softmax.comp -o &quot;private-$n.spv&quot;
+done
+glslc -O --target-env=vulkan1.3 -DWIDTH=256 -DSUBGROUP=32 -DSTRATEGY=2 \
+    -DCAPACITY=256 softmax.comp -o lds-256.spv
+
+variants=(asm32-32 vk32-32 asm256-32 vk256-32 asm256-lds asm256-tree vk256-lds)
+printf &#x27;round,variant,n,width_or_shader,min_us,median_us,max_us,max_abs_error,max_sum_error,errors\n&#x27;
+for round in 0 1 2 3 4; do
+    for ((i=0; i&lt;${#variants[@]}; ++i)); do
+        variant=${variants[(i + 2 * round) % ${#variants[@]}]}
+        case &quot;$variant&quot; in
+            asm32-32)   run=(./measure-hsa 32 32) ;;
+            vk32-32)    run=(./measure-vk 32 private-32.spv 32) ;;
+            asm256-32)  run=(./measure-hsa 256 32) ;;
+            vk256-32)   run=(./measure-vk 256 private-256.spv 32) ;;
+            asm256-lds) run=(./measure-hsa 256 256) ;;
+            asm256-tree) run=(./measure-hsa 256 256 tree) ;;
+            vk256-lds)  run=(./measure-vk 256 lds-256.spv 32) ;;
+        esac
+        printf &#x27;%s,%s,%s\n&#x27; &quot;$((round + 1))&quot; &quot;$variant&quot; &quot;$(timeout -k 2 15 &quot;${run[@]}&quot;)&quot;
+    done
+done
+</code></pre></details>
+<p><a href="softmax/native.md">Rapport Markdown</a> · <a href="softmax/native-results.csv">Mesures brutes</a> · <a href="https://docs.amd.com/api/khub/documents/UkT_UPQL21KfKAMUBFnZTw/content">Manuel AMD RDNA 3</a></p></main><script>
+for (const button of document.querySelectorAll('button[data-source]')) {
+  button.addEventListener('click', () => {
+    const name = button.dataset.source;
+    const source = document.getElementById(name).textContent;
+    const url = URL.createObjectURL(new Blob([source], {type:'text/plain;charset=utf-8'}));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+}
+</script></html>

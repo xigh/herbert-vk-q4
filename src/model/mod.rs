@@ -763,3 +763,5 @@ pub mod gemma;
 
 pub mod gpt_oss;
 pub mod nemochonk;
+
+pub mod muse;

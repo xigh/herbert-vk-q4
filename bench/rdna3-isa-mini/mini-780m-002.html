@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini 002 — masque EXEC</title>
+<style>
+:root { color-scheme: dark; font: 17px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 860px; margin: auto; padding: 3rem 1.25rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: .4rem 0 1rem; }
+h2 { margin-top: 2rem; }
+small, dt { color: #b7c5d6; }
+strong, a { color: #90e9ce; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; }
+dl div, pre { background: #1c2531; padding: .85rem 1rem; border-radius: .55rem; }
+dd { margin: 0; font-size: 1.25rem; font-weight: 650; }
+pre { overflow: auto; font-size: .85rem; }
+summary { cursor: pointer; color: #90e9ce; }
+details { margin: 1rem 0; }
+.asm .comment { color: #a6b5c8; font-style: italic; }
+.asm .directive { color: #d6adff; }
+.asm .label { color: #f7d58a; font-weight: 650; }
+.asm .register { color: #8ed3ff; }
+.asm .number { color: #ffba97; }
+.asm .opcode { color: #90e9ce; }
+#isa-search { display: block; width: min(100%, 34rem); box-sizing: border-box; padding: .65rem; margin-top: .4rem; font: inherit; border: 1px solid #71839b; border-radius: .4rem; }
+#isa-list h3 { overflow-wrap: anywhere; color: #90e9ce; }
+#isa-list li { margin-bottom: 1.5rem; }
+table { border-collapse: collapse; }
+th, td { padding: .5rem; border-bottom: 1px solid #435872; text-align: left; }
+</style>
+<main>
+<nav><a href="mini-780m.html">Retour au rapport</a> · <a href="instructions-rdna3.html#exec">Instructions EXEC</a></nav>
+<h1>Mini 002 · Programmer EXEC</h1>
+<p>Ce corps de kernel montre comment modifier une valeur dans deux lanes, puis réactiver les quatre lanes pour écrire une sortie par lane. Le masque initial attendu est <code>0xF</code>, le masque intermédiaire est <code>0x5</code>.</p>
+<h2>Programme assembleur</h2>
+<pre><code>// Corps de kernel gfx1103 en wave32.
+// Entrée HSA : s[0:1] pointe vers un argument qui contient uint32_t *out.
+// Lancer un seul groupe de quatre work-items. out contient quatre mots.
+
+s_load_b64 s[2:3], s[0:1], 0
+s_waitcnt lgkmcnt(0)
+
+// Construire out + 4 * lane avec le masque initial.
+v_mbcnt_lo_u32_b32 v3, -1, 0
+v_lshlrev_b32 v3, 2, v3
+v_mov_b32 v0, s2
+v_mov_b32 v1, s3
+v_add_co_u32 v0, vcc_lo, v0, v3
+v_add_co_ci_u32 v1, vcc_lo, v1, 0, vcc_lo
+
+// Initialiser le marqueur de toutes les lanes actives.
+v_mov_b32 v2, 0x11111111
+
+// Sauver EXEC et garder les bits 0 et 2.
+s_and_saveexec_b32 s4, 0x5
+v_mov_b32 v2, 0x22222222
+
+// Réactiver les quatre lanes avant le store.
+s_mov_b32 exec_lo, s4
+global_store_b32 v[0:1], v2, off
+s_waitcnt_vscnt null, 0
+s_endpgm</code></pre>
+<p><a href="instructions-rdna3.html#isa-mbcnt"><code>v_mbcnt_lo_u32_b32</code></a> met le numéro de chaque lane active dans <code>v3</code> avec le masque source <code>-1</code>. <a href="instructions-rdna3.html#isa-lshlrev"><code>v_lshlrev_b32</code></a> multiplie ensuite ces indices par quatre pour obtenir des déplacements en octets.</p>
+<h2>Addition de l’adresse de sortie</h2>
+<p>Le mot bas est additionné au déplacement par <code>v_add_co_u32</code>. Si la somme déborde, le bit de retenue de la lane est écrit dans <code>VCC_LO</code>. <code>v_add_co_ci_u32</code> ajoute ensuite ce bit au mot haut. Par exemple, <code>0xfffffff8 + 12</code> donne <code>0x00000004</code> et une retenue de 1, ce qui incrémente le mot haut.</p>
+<h2>Instructions du programme dans l’ordre</h2>
+<ol><li><a href="instructions-rdna3.html#isa-1"><code>s_load_b64 s[2:3], s[0:1], 0</code></a></li>
+<li><a href="instructions-rdna3.html#isa-2"><code>s_waitcnt lgkmcnt(0)</code></a></li>
+<li><a href="instructions-rdna3.html#isa-mbcnt"><code>v_mbcnt_lo_u32_b32 v3, -1, 0</code></a></li>
+<li><a href="instructions-rdna3.html#isa-lshlrev"><code>v_lshlrev_b32 v3, 2, v3</code></a></li>
+<li><a href="instructions-rdna3.html#isa-3"><code>v_mov_b32 v0, s2</code></a></li>
+<li><a href="instructions-rdna3.html#isa-4"><code>v_mov_b32 v1, s3</code></a></li>
+<li><a href="instructions-rdna3.html#isa-add-co"><code>v_add_co_u32 v0, vcc_lo, v0, v3</code></a></li>
+<li><a href="instructions-rdna3.html#isa-add-co-ci"><code>v_add_co_ci_u32 v1, vcc_lo, v1, 0, vcc_lo</code></a></li>
+<li><a href="instructions-rdna3.html#isa-5"><code>v_mov_b32 v2, 0x11111111</code></a></li>
+<li><a href="instructions-rdna3.html#isa-13"><code>s_and_saveexec_b32 s4, 0x5</code></a></li>
+<li><a href="instructions-rdna3.html#isa-5"><code>v_mov_b32 v2, 0x22222222</code></a></li>
+<li><a href="instructions-rdna3.html#isa-11"><code>s_mov_b32 exec_lo, s4</code></a></li>
+<li><a href="instructions-rdna3.html#isa-6"><code>global_store_b32 v[0:1], v2, off</code></a></li>
+<li><a href="instructions-rdna3.html#isa-8"><code>s_waitcnt_vscnt null, 0</code></a></li>
+<li><a href="instructions-rdna3.html#isa-9"><code>s_endpgm</code></a></li></ol>
+<h2>Résultat vérifié sur mini</h2>
+<pre><code>lane         0           1           2           3
+EXEC initial 1           1           1           1
+EXEC filtré  1           0           1           0
+EXEC restauré 1          1           1           1
+out          0x22222222  0x11111111  0x22222222  0x11111111</code></pre>
+<p>La copie vectorielle sous le masque <code>0x5</code> ne modifie que les lanes 0 et 2. Les lanes 1 et 3 conservent leur marqueur initial. La restauration du masque permet aux quatre lanes de participer à l’écriture finale.</p>
+<p>Fichiers utilisés pour l’essai sur <code>gfx1103</code>. <a href="mini-780m-002.s">Kernel complet avec descripteur HSA</a> · <a href="mini-780m-002.c">Lanceur C</a></p>
+<p><a href="https://docs.amd.com/api/khub/documents/UkT_UPQL21KfKAMUBFnZTw/content">Manuel AMD RDNA 3, état EXEC et instructions scalaires et vectorielles</a></p>
+</main></html>

@@ -1,0 +1,65 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef PACKED
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+// Modes: 0 unweighted RMS, 1 centered RMS, 2 centered post-RMS + residual,
+// 3 final weighted RMS, 4 standard LayerNorm with bias.
+layout(local_size_x=256) in;
+layout(binding=0) readonly buffer X { float x[]; };
+layout(binding=1) readonly buffer Weight { uint w[]; };
+layout(binding=2) readonly buffer Bias { uint b[]; };
+layout(binding=3) buffer Y { float y[]; };
+#ifdef PACKED
+layout(binding=4) writeonly buffer Packed { float16_t a16[]; };
+#endif
+layout(push_constant) uniform Params { uint width,mode; };
+shared float partial[8];
+float reduce(float v){
+    float p=subgroupAdd(v);
+    if(gl_SubgroupInvocationID==0) partial[gl_SubgroupID]=p;
+    barrier();
+    p=gl_SubgroupInvocationID<8?partial[gl_SubgroupInvocationID]:0;
+    barrier();
+    return subgroupAdd(p);
+}
+float bf(uint word,uint i) {
+#ifdef HALF_W
+    return unpackHalf2x16(word)[i%2];
+#else
+    return uintBitsToFloat((word << ((1u-i%2)*16)) & 0xffff0000u);
+#endif
+}
+void main(){
+    uint base=gl_WorkGroupID.x*width;
+    uint t=gl_LocalInvocationIndex;
+    float mean=0;
+    if(mode==4) {
+        for(uint i=t;i<width;i+=256) mean+=x[base+i];
+        mean=reduce(mean)/float(width);
+    }
+    float sum=0;
+    for(uint i=t;i<width;i+=256){
+        float v=x[base+i]-mean;
+        sum+=v*v;
+    }
+    float scale=inversesqrt(reduce(sum)/float(width)+(mode==2?1e-8:1e-5));
+    for(uint i=t;i<width;i+=256){
+        float a=(x[base+i]-mean)*scale;
+#ifdef PACKED
+        a*=bf(w[i/2],i)+1.;
+#else
+        if(mode!=0) a*=bf(w[i/2],i)+(mode<=2?1:0);
+        if(mode==4) a+=bf(b[i/2],i);
+        if(mode==2) a+=y[base+i];
+#endif
+#ifdef PACKED
+        // mode 1 retains a second copy for full-precision K/V projections.
+        a16[(i/64*256+gl_WorkGroupID.x)*64+i%64]=float16_t(a);
+        if(mode==1) y[base+i]=a;
+#else
+        y[base+i]=a;
+#endif
+    }
+}

@@ -1,0 +1,18 @@
+#version 450
+layout(local_size_x=256) in;
+layout(binding=0) buffer X { float x[]; };
+layout(binding=1) readonly buffer Z { float z[]; };
+layout(push_constant) uniform Params { uint n,op,width; };
+void main(){
+    uint i=gl_WorkGroupID.y*width+gl_GlobalInvocationID.x;
+    if(gl_GlobalInvocationID.x>=width) return;
+    if(op==0) x[i]=x[i]*z[i]/(1.+exp(-x[i]));
+    if(op==1) x[i]+=z[i];
+    if(op==2){
+        // Pixel shuffle [H/2,W/2,1536,2,2] in channel-major order.
+        uint row=gl_WorkGroupID.y;
+        uint j=gl_GlobalInvocationID.x;
+        uint src=((row/(n/2))*2+j%4/2)*n+(row%(n/2))*2+j%2;
+        x[i]=z[src*1536+j/4];
+    }
+}

@@ -1,0 +1,97 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Row-major W[out,in], X[batch,in]. Decode uses one wave per result.
+// Prefill and perception share a 32x32 tile of each matrix across 128 threads.
+layout(binding=0) readonly buffer Input { float x[]; };
+layout(binding=1) readonly buffer Weight { uint w[]; };
+layout(binding=2) readonly buffer Bias { uint b[]; };
+layout(binding=3) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Params { uint m,n,k,bias,gelu; };
+
+float bf(uint word,uint i) {
+#ifdef HALF_W
+    return unpackHalf2x16(word)[i%2];
+#else
+    return uintBitsToFloat((word << ((1u-i%2)*16)) & 0xffff0000u);
+#endif
+}
+uint weight_offset(uint col,uint s) {
+#ifdef JOINT
+    // The up view starts 64 rows into the first shared gate/up slice.
+    return (col/64)*(128*k)+(s/64)*8192+(col%64)*64+s%64;
+#elif defined(BLOCK_W)
+    return (col/128)*(128*k)+(s/64)*8192+(col%128)*64+s%64;
+#else
+    return col*k+s;
+#endif
+}
+void weights(uint i,out vec4 a,out vec4 c) {
+#ifdef Q4
+    uint j=i/32*5;
+    vec2 dm=unpackHalf2x16(w[j]);
+    uint q=w[j+1+(i%32)/8];
+    uvec4 v=uvec4(q) >> uvec4(0,4,8,12);
+    a=vec4(v & 15u)*dm.x+dm.y;
+    c=vec4((v>>16u) & 15u)*dm.x+dm.y;
+#else
+    uvec4 v=uvec4(w[i/2],w[i/2+1],w[i/2+2],w[i/2+3]);
+    a=vec4(bf(v.x,0),bf(v.x,1),bf(v.y,0),bf(v.y,1));
+    c=vec4(bf(v.z,0),bf(v.z,1),bf(v.w,0),bf(v.w,1));
+#endif
+}
+void store_result(uint row,uint col,float v) {
+    if (bias!=0) v+=bf(b[col/2],col);
+    if (gelu!=0) {
+        // erf(x/sqrt(2)), Abramowitz & Stegun 7.1.26
+        float t=1.0/(1.0+0.231641888*abs(v));
+        float r=(((((1.061405429*t-1.453152027)*t+1.421413741)*t-0.284496736)*t+0.254829592)*t);
+        v*=0.5*(1.0+sign(v)*(1.0-r*exp(-0.5*v*v)));
+    }
+    y[row*n+col]=v;
+}
+#ifdef MV
+layout(local_size_x=128) in;
+void main(){
+    uint col=gl_WorkGroupID.x*4+gl_SubgroupID;
+    float sum=0;
+    for(uint i=gl_SubgroupInvocationID*8;i<k;i+=256) {
+        vec4 a,c;
+        weights(weight_offset(col,i),a,c);
+        sum+=dot(a,vec4(x[i],x[i+1],x[i+2],x[i+3]))+dot(c,vec4(x[i+4],x[i+5],x[i+6],x[i+7]));
+    }
+    sum=subgroupAdd(sum);
+    if(gl_SubgroupInvocationID==0) store_result(0,col,sum);
+}
+#else
+layout(local_size_x=128) in;
+shared float xs[32][33],ws[32][33];
+void main(){
+    uint t=gl_LocalInvocationIndex;
+    uint row=gl_WorkGroupID.y*32, col=gl_WorkGroupID.x*32;
+    uint r=t/8,c=t%8;
+    vec4 lo=vec4(0),hi=vec4(0);
+    for(uint s=0;s<k;s+=32){
+        uint h=t/4, i=t%4*8;
+        vec4 a=vec4(0),d=vec4(0);
+        if(s+i<k) weights(weight_offset(col+h,s+i),a,d);
+        for(uint j=0;j<4;j++){
+            ws[h][i+j]=a[j]; ws[h][i+4+j]=d[j];
+        }
+        for(uint j=0;j<8;j++){
+            uint u=t/32+j*4, v=t%32;
+            xs[u][v]=(row+u<m && s+v<k)?x[(row+u)*k+s+v]:0;
+        }
+        barrier();
+        for(uint j=0;j<32;j++){
+            vec4 weight=vec4(ws[c][j],ws[c+8][j],ws[c+16][j],ws[c+24][j]);
+            lo+=xs[r][j]*weight;
+            hi+=xs[r+16][j]*weight;
+        }
+        barrier();
+    }
+    for(uint j=0;j<4;j++){
+        if(row+r<m) store_result(row+r,col+c+j*8,lo[j]);
+        if(row+r+16<m) store_result(row+r+16,col+c+j*8,hi[j]);
+    }
+}
+#endif

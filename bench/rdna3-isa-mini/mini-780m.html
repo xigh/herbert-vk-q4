@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radeon 780M de mini — assembleur RDNA 3</title>
+<style>
+:root { color-scheme: dark; font: 17px/1.6 system-ui, sans-serif; background: #10141b; color: #e8eef6; }
+main { max-width: 860px; margin: auto; padding: 3rem 1.25rem; }
+h1 { font-size: clamp(2rem, 6vw, 3.4rem); line-height: 1.1; margin: .4rem 0 1rem; }
+h2 { margin-top: 2rem; }
+small, dt { color: #b7c5d6; }
+strong, a { color: #90e9ce; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: .75rem; }
+dl div, pre { background: #1c2531; padding: .85rem 1rem; border-radius: .55rem; }
+dd { margin: 0; font-size: 1.25rem; font-weight: 650; }
+pre { overflow: auto; font-size: .85rem; }
+summary { cursor: pointer; color: #90e9ce; }
+details { margin: 1rem 0; }
+.asm .comment { color: #a6b5c8; font-style: italic; }
+.asm .directive { color: #d6adff; }
+.asm .label { color: #f7d58a; font-weight: 650; }
+.asm .register { color: #8ed3ff; }
+.asm .number { color: #ffba97; }
+.asm .opcode { color: #90e9ce; }
+#isa-search { display: block; width: min(100%, 34rem); box-sizing: border-box; padding: .65rem; margin-top: .4rem; font: inherit; border: 1px solid #71839b; border-radius: .4rem; }
+#isa-list h3 { overflow-wrap: anywhere; color: #90e9ce; }
+#isa-list li { margin-bottom: 1.5rem; }
+</style>
+<main>
+<small>mini · 21 décembre 2026</small>
+<h1>Assembleur natif sur le Radeon 780M</h1>
+<p><strong>5 lancements réussis sur 5.</strong> Le GPU a écrit <code>0x1234abcd</code> en mémoire avec <code>global_store_b32</code>. Le CPU a relu la valeur attendue après chaque signal de fin HSA.</p>
+<dl>
+<div><dt>Cible ISA</dt><dd>gfx1103</dd></div>
+<div><dt>Unités de calcul</dt><dd>12 CU</dd></div>
+<div><dt>Largeur du wavefront</dt><dd>32 lanes</dd></div>
+<div><dt>SIMD déclarés</dt><dd>24</dd></div>
+<div><dt>LDS déclarée</dt><dd>64 Kio</dd></div>
+</dl>
+<p>La cible, les CU et la taille du wavefront proviennent de <code>rocminfo</code>. Les valeurs SIMD et LDS proviennent de la topologie KFD.</p>
+<p><a href="architecture-780m.html">Voir les schémas de l’architecture du 780M</a></p>
+<p><a href="mini-780m-002.html">Mini 002 · Programmer le masque EXEC</a></p>
+<p>Addition de vecteurs en RAM · <a href="mini-780m-003.html">Une wave</a> · <a href="mini-780m-004.html">Plusieurs waves dans un groupe</a> · <a href="mini-780m-005.html">Plusieurs groupes et fin de vecteur</a> · <a href="mini-780m-006.html">Autour de la capacité du L2</a> · <a href="mini-780m-007.html">Grands vecteurs en RAM</a></p>
+<p><a href="mini-780m-008.html">Mini 008 · Softmax FP32 et comparaison LDS</a></p>
+<p><a href="mini-780m-009.html">Mini 009 · Softmax écrit en assembleur RDNA 3</a></p>
+<p><a href="mini-780m-010.html">Mini 010 · Analyse comparative et harnais déterministe</a></p>
+<p><a href="mini-780m-011.html">Mini 011 · Routeur Qwen4 FP16 en assembleur</a></p>
+<p><a href="mini-780m-013.html">Mini 013 · Mesurer ce qui ralentit l’arbre</a></p>
+<h2>Exécution</h2>
+<p>Clang et LLD 19 produisent un binaire AMDGPU. Le lanceur <a href="run-c.html">run.c commenté</a> le charge et soumet un seul work-item via HSA. Essai sur Debian 13, Linux 7.3.4+deb13-amd64 et HSA Runtime 6.1.2-3.</p>
+<pre>GPU: gfx1103
+GPU store: 0x1234abcd (expected 0x1234abcd)</pre>
+<p>Ce test valide l’exécution native et la visibilité de l’écriture côté CPU. Les mesures de latence et de débit restent à faire.</p>
+<p><a href="instructions-rdna3.html">Consulter la référence des instructions RDNA 3</a></p>
+<details><summary>Kernel assembleur</summary><pre class="asm"><code><span class="comment">// Kernel HSA gfx1103. Un seul work-item écrit un marqueur de 32 bits.</span>
+<span class="directive">.text</span>
+<span class="comment">// Aligne le point d’entrée sur 256 octets.</span>
+<span class="directive">.p2align</span> <span class="number">8</span>
+<span class="directive">.globl</span> store_marker
+<span class="directive">.type</span> store_marker,@function
+<span class="label">store_marker:</span>
+    <span class="comment">// Le descripteur demande le pointeur kernarg dans s[0:1].</span>
+    <span class="comment">// Les huit premiers octets contiennent l’adresse de sortie.</span>
+    <span class="opcode">s_load_b64</span> <span class="register">s[2:3]</span>, <span class="register">s[0:1]</span>, <span class="number">0x0</span>
+    <span class="comment">// Attend la fin de la lecture scalaire avant de lire s[2:3].</span>
+    <span class="opcode">s_waitcnt</span> lgkmcnt(<span class="number">0</span>)
+    <span class="comment">// Copie les deux moitiés de l’adresse dans v[0:1],</span>
+    <span class="comment">// la paire de VGPR utilisée par l’écriture globale.</span>
+    <span class="opcode">v_mov_b32</span> <span class="register">v0</span>, <span class="register">s2</span>
+    <span class="opcode">v_mov_b32</span> <span class="register">v1</span>, <span class="register">s3</span>
+    <span class="opcode">v_mov_b32</span> <span class="register">v2</span>, <span class="number">0x1234abcd</span>
+    <span class="comment">// Écrit le marqueur de v2 à l’adresse 64 bits, sans base scalaire.</span>
+    <span class="opcode">global_store_b32</span> <span class="register">v[0:1]</span>, <span class="register">v2</span>, <span class="register">off</span>
+    <span class="opcode">s_waitcnt</span> vmcnt(<span class="number">0</span>)
+    <span class="comment">// Sur RDNA 3, vscnt suit les écritures vectorielles. Attend</span>
+    <span class="comment">// leur fin avant s_endpgm. Le paquet HSA demande une clôture</span>
+    <span class="comment">// à portée système pour que le CPU puisse relire la valeur.</span>
+    <span class="opcode">s_waitcnt_vscnt</span> <span class="register">null</span>, <span class="number">0</span>
+    <span class="opcode">s_endpgm</span>
+<span class="directive">.size</span> store_marker, .-store_marker
+
+<span class="comment">// Descripteur lu par le runtime HSA, aligné sur 64 octets.</span>
+<span class="directive">.rodata</span>
+<span class="directive">.p2align</span> <span class="number">6</span>
+<span class="directive">.amdhsa_kernel</span> store_marker
+    <span class="comment">// Un seul argument de huit octets, le pointeur de sortie.</span>
+<span class="directive">    .amdhsa_kernarg_size</span> <span class="number">8</span>
+<span class="directive">    .amdhsa_user_sgpr_kernarg_segment_ptr</span> <span class="number">1</span>
+    <span class="comment">// Le kernel n’a pas besoin de connaître son groupe de travail.</span>
+<span class="directive">    .amdhsa_system_sgpr_workgroup_id_x</span> <span class="number">0</span>
+    <span class="comment">// Registres utilisés par le kernel, v0 à v2 et s0 à s3.</span>
+<span class="directive">    .amdhsa_next_free_vgpr</span> <span class="number">3</span>
+<span class="directive">    .amdhsa_next_free_sgpr</span> <span class="number">4</span>
+    <span class="comment">// Sélectionne le mode wave32. Le lancement active une seule lane.</span>
+<span class="directive">    .amdhsa_wavefront_size32</span> <span class="number">1</span>
+<span class="directive">.end_amdhsa_kernel</span>
+</code></pre></details>
+<details><summary>Commandes de reproduction</summary><p>Dans un répertoire temporaire contenant <a href="store.s">store.s</a> et <a href="run.c">run.c</a>. Les paquets HSA sont extraits localement, sans installation système.</p><pre><code>apt download libhsa-runtime64-1 libhsa-runtime-dev libhsakmt1 rocminfo
+for package in ./*.deb; do dpkg-deb -x &quot;$package&quot; sys; done
+lib=&quot;$PWD/sys/usr/lib/x86_64-linux-gnu&quot;
+export LD_LIBRARY_PATH=&quot;$lib&quot;
+sys/usr/bin/rocminfo
+clang -target amdgcn-amd-amdhsa -mcpu=gfx1103 -c store.s -o store.o
+ld.lld -shared store.o -o store.hsaco
+clang -Wall -Wextra -Werror -I sys/usr/include run.c \
+  -L &quot;$lib&quot; -Wl,-rpath-link,&quot;$lib&quot; -lhsa-runtime64 -o run
+timeout 10 ./run
+</code></pre></details>
+
+</main>
+</html>

@@ -1,0 +1,13 @@
+#version 450
+// Out-of-band permutation, bitwise on both FP16 and BF16 words.
+// [row][64] -> [4][row][16] or [8][row][8] depending on vector count.
+layout(local_size_x=256) in;
+layout(binding=1) readonly buffer Source { uvec4 src[]; };
+layout(binding=3) writeonly buffer Target { uvec4 dst[]; };
+layout(push_constant) uniform Params { uint rows,vectors; };
+void main() {
+    uint i=gl_GlobalInvocationID.x + gl_WorkGroupID.y*gl_NumWorkGroups.x*256;
+    uint row=(i/8)%rows;
+    uint base=i/(8*rows)*(8*rows);
+    dst[base+((i%8)/vectors*rows+row)*vectors+(i%vectors)]=src[i];
+}

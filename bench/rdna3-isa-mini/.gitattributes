@@ -1,0 +1,4 @@
+# Preserve archived tool output and the byte identities used in the reports.
+*.aco.log -text -whitespace
+softmax/wg256-lds-256-spm.csv -text -whitespace
+router/tree-ablation/generated.md -whitespace

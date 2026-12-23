@@ -105,3 +105,7 @@ The first example uses signed Q8 for all 14 candidate weight families. The secon
 * For paired comparisons pass the same `--force continuation.json` and distinct `--logits FILE` paths to both commands. Each file contains one FP32 vector over the full vocabulary per position.
 
 Run the GPU checks with `HERBERT_VK_DEVICE=780M cargo test --locked --release --lib olala_tests -- --nocapture --test-threads=1`. Set the device substring to match your GPU. Check the output for skipped tests.
+
+## Strix Halo
+
+[Protocole HP Z2 Mini G1a](bench/strix-halo/README.md) pour Qwen4, Muse Glimmer et Mistral Nano, avec reprise des microbenchmarks du Radeon 780M.

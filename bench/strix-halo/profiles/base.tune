@@ -1,0 +1,4 @@
+prefill.block=256
+sdpa.split=8
+sdpa.gq=8
+gemm.auto=0

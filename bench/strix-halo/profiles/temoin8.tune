@@ -1,0 +1,13 @@
+prefill.block=256
+prefill.split=0
+sdpa.split=8
+sdpa.gq=8
+gemm.auto=0
+weights.q4=0
+weights.q8=1
+route.rank=2
+moe.routewave=32
+moe.grid=3
+moe.gather=1
+moe.combine=2
+moe.seg=1
